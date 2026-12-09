@@ -9,22 +9,13 @@
       "value": "${AZURE_ENV_NAME}"
     },
     "entraTenantId": {
-      "value": "${ENTRA_TENANT_ID}"
+      "value": "${ENTRA_TENANT_ID=}"
     },
     "entraClientId": {
-      "value": "${ENTRA_CLIENT_ID}"
+      "value": "${ENTRA_CLIENT_ID=}"
     },
-    "entraClientSecretValue": {
-      "value": "${ENTRA_CLIENT_SECRET=}"
-    },
-    "jwtSigningSecretValue": {
-      "value": "${JWT_SIGNING_SECRET=}"
-    },
-    "oauthAccessTokenLifetimeMinutes": {
-      "value": "${OAUTH_ACCESS_TOKEN_LIFETIME_MINUTES=}"
-    },
-    "oauthRefreshReplayLifetimeMinutes": {
-      "value": "${OAUTH_REFRESH_REPLAY_LIFETIME_MINUTES=}"
+    "mcpClientRedirectUris": {
+      "value": "${ENTRA_CLIENT_REDIRECT_URIS=}"
     },
     "cosmosServerless": {
       "value": "${COSMOS_SERVERLESS=false}"
@@ -33,7 +24,10 @@
       "value": "${FRONT_DOOR_SKU=Standard_AzureFrontDoor}"
     },
     "customDomainName": {
-      "value": "${CUSTOM_DOMAIN_NAME=}"
+      "value": "${CUSTOM_DOMAIN_NAME}"
+    },
+    "customDomainCertificateId": {
+      "value": "${CUSTOM_DOMAIN_CERTIFICATE_ID=}"
     },
     "frontDoorProfileName": {
       "value": "${FRONT_DOOR_PROFILE_NAME=}"

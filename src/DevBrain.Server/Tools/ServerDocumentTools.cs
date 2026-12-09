@@ -1,6 +1,7 @@
 using System.Text.Json;
 using DevBrain.Core.Models;
 using DevBrain.Core.Services;
+using DevBrain.Server.Authentication;
 using System.ComponentModel;
 using Microsoft.AspNetCore.Http;
 using ModelContextProtocol.Server;
@@ -57,7 +58,18 @@ public sealed class ServerDocumentTools
             };
 
             var saved = await _store.UpsertAsync(document);
-            return JsonSerializer.Serialize(saved);
+
+            // Metadata only: the caller already has the body, and echoing it back costs tokens.
+            return JsonSerializer.Serialize(new
+            {
+                key = saved.Key,
+                project = saved.Project,
+                tags = saved.Tags,
+                updatedAt = saved.UpdatedAt,
+                updatedBy = saved.UpdatedBy,
+                contentHash = saved.ContentHash,
+                contentLength = saved.ContentLength ?? saved.Content.Length
+            });
         }
         catch (Exception ex)
         {
@@ -65,7 +77,7 @@ public sealed class ServerDocumentTools
         }
     }
 
-    [McpServerTool(Name = "GetDocument", ReadOnly = true, Idempotent = true), Description("Retrieve a document by key.")]
+    [McpServerTool(Name = "GetDocument", ReadOnly = true, Idempotent = true), Description("Retrieve a document by key. The document body is returned in the 'text' field.")]
     public async Task<string> GetDocument(
         [Description("Document key to retrieve.")] string key,
         [Description("Project scope (default: \"default\").")] string? project)
@@ -76,7 +88,20 @@ public sealed class ServerDocumentTools
             return $"Document not found: '{key}'";
         }
 
-        return JsonSerializer.Serialize(document);
+        // The body is returned as "text", not "content". A tool result is itself wrapped in an MCP
+        // "content" array, and ChatGPT shows an empty result when the JSON inside has a top-level
+        // "content" field of its own.
+        return JsonSerializer.Serialize(new
+        {
+            key = document.Key,
+            project = document.Project,
+            text = document.Content,
+            tags = document.Tags,
+            updatedAt = document.UpdatedAt,
+            updatedBy = document.UpdatedBy,
+            contentHash = document.ContentHash,
+            contentLength = document.ContentLength ?? document.Content.Length
+        });
     }
 
     [McpServerTool(Name = "GetDocumentMetadata", ReadOnly = true, Idempotent = true), Description("Retrieve document metadata (key, project, tags, updatedAt, updatedBy, contentHash, contentLength) without the content body. Use to check whether a document exists, its size, and whether it has changed — without consuming tokens on the full content.")]
@@ -236,7 +261,7 @@ public sealed class ServerDocumentTools
         {
             return JsonSerializer.Serialize(new[]
             {
-                new { key = documents[0].Key, content = documents[0].Content }
+                new { key = documents[0].Key, text = documents[0].Content }
             });
         }
 
@@ -405,7 +430,7 @@ public sealed class ServerDocumentTools
             {
                 return JsonSerializer.Serialize(new[]
                 {
-                    new { key = documents[0].Key, content = documents[0].Content }
+                    new { key = documents[0].Key, text = documents[0].Content }
                 });
             }
 
@@ -474,21 +499,6 @@ public sealed class ServerDocumentTools
         return $"Keys must use ':' as separator. Got '{key}' — did you mean '{suggested}'?";
     }
 
-    private string GetCallerIdentity()
-    {
-        var claimsPrincipal = _httpContextAccessor.HttpContext?.User;
-
-        if (claimsPrincipal?.Identity?.IsAuthenticated == true)
-        {
-            var upn = claimsPrincipal.FindFirst("preferred_username")?.Value;
-            if (!string.IsNullOrEmpty(upn))
-                return upn;
-
-            var oid = claimsPrincipal.FindFirst("oid")?.Value;
-            if (!string.IsNullOrEmpty(oid))
-                return oid;
-        }
-
-        return "unknown";
-    }
+    private string GetCallerIdentity() =>
+        EntraAuthentication.ResolveCallerIdentity(_httpContextAccessor.HttpContext?.User);
 }

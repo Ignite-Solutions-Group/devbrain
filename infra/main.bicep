@@ -1,35 +1,34 @@
+extension microsoftGraphV1
+
 @description('Azure region for all resources.')
 param location string = 'eastus'
 
 @description('Environment name used for resource naming (set by azd).')
 param environmentName string
 
-// ─── OAuth DCR facade parameters ────────────────────────────────────────────
+// ─── Microsoft Entra sign-in ────────────────────────────────────────────────
 //
-// Tenant and client IDs must be set by the deployer before first provision. Secret bootstrap values
-// use separate secure parameters below and are stored in Key Vault.
+// MCP clients sign in to Entra directly, and the server validates the tokens Entra issues. The server
+// holds no client secret and issues no tokens of its own, so there is nothing secret to provision.
+//
+// By default this template creates both app registrations: one for the DevBrain server and one public
+// client that MCP clients sign in through. Set entraClientId to use registrations you manage yourself.
 
-@description('Entra tenant GUID (single-tenant only — not "common" or "organizations").')
+@description('Optional client ID of a DevBrain server app registration you manage yourself. Leave empty to have this template create the server and MCP client registrations.')
+param entraClientId string = ''
+
+@description('Optional Entra tenant GUID, used only together with entraClientId when users sign in from a tenant other than this subscription\'s. Ignored when the template creates the registrations, because it can only create them in the subscription\'s tenant.')
+param entraTenantId string = ''
+
+@description('Optional comma-separated redirect URIs to add to the MCP client registration this template creates, for example the callback URL ChatGPT shows for its app.')
+param mcpClientRedirectUris string = ''
+
+@description('Public host name clients connect to, for example devbrain.contoso.com. The Entra Application ID URI must be https://<this host>/mcp, and Entra only accepts a host on a domain verified in the tenant, so the default Container Apps host name can\'t be used.')
 @minLength(1)
-param entraTenantId string
+param customDomainName string
 
-@description('Entra app registration client ID for the single pre-registered DevBrain app.')
-@minLength(1)
-param entraClientId string
-
-@secure()
-@description('Optional Entra client secret value to seed into Key Vault on first provision. Leave empty when the secret already exists.')
-param entraClientSecretValue string = ''
-
-@secure()
-@description('Optional base64-encoded 32-byte JWT signing secret to seed into Key Vault on first provision. Leave empty when the secret already exists.')
-param jwtSigningSecretValue string = ''
-
-@description('Optional local DevBrain access-token lifetime in whole minutes. Leave empty for the application default.')
-param oauthAccessTokenLifetimeMinutes string = ''
-
-@description('Optional rotated-refresh-token replay marker lifetime in whole minutes. Leave empty for the application default.')
-param oauthRefreshReplayLifetimeMinutes string = ''
+@description('Optional resource ID of the Container Apps certificate for customDomainName. Set it after you bind the host name to the Container App, so later provisions keep the binding. Not used with Front Door, which serves the host name itself.')
+param customDomainCertificateId string = ''
 
 // The placeholder listens on 8080 and serves /healthz, so the first revision passes the same ingress
 // port and probes as DevBrain itself before azd deploys the real image.
@@ -47,12 +46,9 @@ param containerAppMaxReplicas int = 3
 @description('Create the Cosmos DB account in serverless (pay-per-request) mode instead of provisioned throughput. Useful when the subscription\'s one free-tier account is already taken. Applies only when the account is first created; Cosmos DB cannot switch an existing account to serverless.')
 param cosmosServerless bool = false
 
-// ─── Optional public host name and Azure Front Door ─────────────────────────
+// ─── Optional Azure Front Door ──────────────────────────────────────────────
 
-@description('Optional public host name, for example devbrain.contoso.com. When set, OAuth URLs and the Entra redirect URI use it instead of the Container Apps host name.')
-param customDomainName string = ''
-
-@description('Optional existing Azure Front Door Standard/Premium profile to publish DevBrain through. Requires customDomainName. The app then rejects requests that did not come through this profile.')
+@description('Optional existing Azure Front Door Standard/Premium profile to publish DevBrain through. The app then rejects requests that did not come through this profile.')
 param frontDoorProfileName string = ''
 
 @description('Resource group of the Front Door profile. Defaults to this deployment\'s resource group.')
@@ -81,40 +77,6 @@ param dnsZoneSubscriptionId string = ''
 param frontDoorAllowedCountryCodes string = ''
 
 var resourceToken = toLower(uniqueString(subscription().id, environmentName, location))
-
-// ─── Storage Account (Data Protection key ring) ─────────────────────────────
-
-resource storageAccount 'Microsoft.Storage/storageAccounts@2023-05-01' = {
-  name: 'sadevbrain${substring(resourceToken, 0, 6)}'
-  location: location
-  kind: 'StorageV2'
-  sku: {
-    name: 'Standard_LRS'
-  }
-  properties: {
-    supportsHttpsTrafficOnly: true
-    minimumTlsVersion: 'TLS1_2'
-  }
-}
-
-resource blobService 'Microsoft.Storage/storageAccounts/blobServices@2023-05-01' = {
-  parent: storageAccount
-  name: 'default'
-}
-
-// ─── Data Protection key ring blob container ────────────────────────────────
-//
-// Holds the ASP.NET Core Data Protection key ring (single keys.xml blob) that encrypts upstream
-// Entra tokens at rest. The name keeps its original `-v2` suffix so existing deployments keep
-// their key ring (and live OAuth sessions) across the Functions host retirement.
-
-resource dataProtectionV2KeysContainer 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = {
-  parent: blobService
-  name: 'dataprotection-keys-v2'
-  properties: {
-    publicAccess: 'None'
-  }
-}
 
 // ─── Cosmos DB ───────────────────────────────────────────────────────────────
 
@@ -169,28 +131,6 @@ resource cosmosContainer 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/con
       // expiration"). Real documents have no `ttl` field so they live forever;
       // chunked-upload staging docs (UpsertDocumentChunked) set `ttl` explicitly
       // so abandoned uploads self-clean after a few hours.
-      defaultTtl: -1
-    }
-  }
-}
-
-// ─── OAuth state container (DCR facade) ─────────────────────────────────────
-//
-// Holds the five DCR-facade record kinds: client:{id}, txn:{state}, code:{code},
-// upstream:{jti}, refresh:{token}. Every record sets `ttl` explicitly via the
-// application code (see CosmosOAuthStateStore). defaultTtl: -1 keeps the TTL
-// feature on without a default expiration.
-
-resource cosmosOAuthStateContainer 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers@2024-05-15' = {
-  parent: cosmosDatabase
-  name: 'oauth_state'
-  properties: {
-    resource: {
-      id: 'oauth_state'
-      partitionKey: {
-        paths: ['/key']
-        kind: 'Hash'
-      }
       defaultTtl: -1
     }
   }
@@ -265,70 +205,98 @@ resource containerAppIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@
   location: location
 }
 
-// ─── Key Vault (DCR facade) ─────────────────────────────────────────────────
-//
-// Holds two secrets managed outside the application runtime:
-//   - jwt-signing-secret: base64-encoded 32-byte HMAC key for DevBrain JWT signing.
-//     Generate with: `openssl rand -base64 32`
-//   - entra-client-secret: the client secret from the tenant-admin-created Entra app registration.
-//
-// Existing deployments leave the secure seed parameters empty so Bicep does not replace either
-// secret. A new deployment may supply them once through secure azd environment values.
+// ─── Entra app registrations ────────────────────────────────────────────────
 
-resource keyVault 'Microsoft.KeyVault/vaults@2023-07-01' = {
-  // Compressed form of the {type}devbrain{resourceToken} naming convention. The hyphenated form
-  // `kv-devbrain-${resourceToken}` would be 25 chars, one over the KV 24-char limit, so we fall
-  // back to the compressed form (consistent with how the storage account is named): 2 + 8 + 13 = 23.
-  name: 'kvdevbrain${resourceToken}'
-  location: location
-  properties: {
-    sku: {
-      family: 'A'
-      name: 'standard'
-    }
-    tenantId: subscription().tenantId
-    enableRbacAuthorization: true
-    enableSoftDelete: true
-    softDeleteRetentionInDays: 90
-    enablePurgeProtection: true
-    publicNetworkAccess: 'Enabled'
+var manageEntraApps = empty(entraClientId)
+// Registrations this template creates always live in the subscription's tenant, so that is the
+// tenant the server must trust. A different tenant only applies to registrations managed elsewhere.
+var effectiveTenantId = manageEntraApps || empty(entraTenantId) ? tenant().tenantId : entraTenantId
+var entraScopeName = 'documents.readwrite'
+var entraScopeId = guid(resourceGroup().id, environmentName, 'scope', entraScopeName)
+var entraUserRoleId = guid(resourceGroup().id, environmentName, 'role', 'DevBrain.User')
+
+// Entra ignores the port on http://localhost redirect URIs, so clients that listen on a random port match.
+var defaultMcpClientRedirectUris = [
+  'http://localhost/callback' // Claude Code
+  'http://localhost' // Clients that sign in through a system browser on a bare loopback address
+  'http://127.0.0.1:33418/' // VS Code
+  'https://claude.ai/api/mcp/auth_callback' // Claude (claude.ai, desktop, mobile)
+]
+var extraMcpClientRedirectUris = empty(mcpClientRedirectUris) ? [] : filter(map(split(mcpClientRedirectUris, ','), uri => trim(uri)), uri => !empty(uri))
+
+// A public client with no secret. Every MCP client signs in through it, each with its own redirect URI.
+resource mcpClientApp 'Microsoft.Graph/applications@v1.0' = if (manageEntraApps) {
+  uniqueName: 'devbrain-mcp-client-${resourceToken}'
+  displayName: 'DevBrain MCP Client (${environmentName})'
+  signInAudience: 'AzureADMyOrg'
+  publicClient: {
+    redirectUris: union(defaultMcpClientRedirectUris, extraMcpClientRedirectUris)
   }
 }
 
-// ─── Data Protection master key (upstream token encryption) ─────────────────
-//
-// ASP.NET Core Data Protection protects its key ring with this key (via wrapKey/unwrapKey).
-// The Container App identity's Key Vault Crypto User role (granted below) covers the required operations.
-// Key rotation here rotates the KEK, not the data keys; DP handles data-key rotation internally.
+resource mcpClientServicePrincipal 'Microsoft.Graph/servicePrincipals@v1.0' = if (manageEntraApps) {
+  appId: mcpClientApp!.appId
+}
 
-resource dataProtectionKey 'Microsoft.KeyVault/vaults/keys@2023-07-01' = {
-  parent: keyVault
-  name: 'data-protection-key'
-  properties: {
-    kty: 'RSA'
-    keySize: 2048
-    keyOps: [
-      'wrapKey'
-      'unwrapKey'
+// The DevBrain server as an API. It stays a pure resource: no redirect URIs and no credentials, so
+// Entra never issues an ID token for it.
+resource serverApp 'Microsoft.Graph/applications@v1.0' = if (manageEntraApps) {
+  uniqueName: 'devbrain-server-${resourceToken}'
+  displayName: 'DevBrain (${environmentName})'
+  signInAudience: 'AzureADMyOrg'
+  // Clients name the resource by its URL, and Entra issues a token only when that URL is the
+  // Application ID URI. Entra accepts it only on a domain verified in the tenant.
+  identifierUris: [
+    'https://${toLower(customDomainName)}/mcp'
+  ]
+  api: {
+    requestedAccessTokenVersion: 2
+    oauth2PermissionScopes: [
+      {
+        id: entraScopeId
+        value: entraScopeName
+        // Admin consent only: the MCP client is pre-authorized, and no other client application
+        // should be able to obtain this scope through user consent.
+        type: 'Admin'
+        isEnabled: true
+        adminConsentDisplayName: 'Read and write DevBrain documents'
+        adminConsentDescription: 'Read and write DevBrain documents as the signed-in user.'
+        userConsentDisplayName: 'Read and write DevBrain documents'
+        userConsentDescription: 'Read and write DevBrain documents on your behalf.'
+      }
+    ]
+    // Pre-authorizing the client means users aren't asked to consent.
+    preAuthorizedApplications: [
+      {
+        appId: mcpClientApp!.appId
+        delegatedPermissionIds: [
+          entraScopeId
+        ]
+      }
     ]
   }
+  appRoles: [
+    {
+      id: entraUserRoleId
+      value: 'DevBrain.User'
+      displayName: 'DevBrain User'
+      description: 'Can connect to DevBrain'
+      allowedMemberTypes: [
+        'User'
+      ]
+      isEnabled: true
+    }
+  ]
 }
 
-resource entraClientSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (!empty(entraClientSecretValue)) {
-  parent: keyVault
-  name: 'entra-client-secret'
-  properties: {
-    value: entraClientSecretValue
-  }
+// The enterprise application where users and groups are assigned the DevBrain User role. Requiring
+// assignment makes Entra stop unassigned users at sign-in.
+resource serverServicePrincipal 'Microsoft.Graph/servicePrincipals@v1.0' = if (manageEntraApps) {
+  appId: serverApp!.appId
+  appRoleAssignmentRequired: true
 }
 
-resource jwtSigningSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (!empty(jwtSigningSecretValue)) {
-  parent: keyVault
-  name: 'jwt-signing-secret'
-  properties: {
-    value: jwtSigningSecretValue
-  }
-}
+var effectiveEntraClientId = manageEntraApps ? serverApp!.appId : entraClientId
 
 var containerAppName = 'ca-devbrain-${substring(resourceToken, 0, 6)}'
 var containerAppHostName = '${containerAppName}.${containerAppsEnvironment.properties.defaultDomain}'
@@ -336,12 +304,22 @@ var containerAppBaseUrl = 'https://${containerAppHostName}'
 
 // Front Door forwards with the Container Apps host name as the Host header, so AllowedHosts keeps it
 // alongside the public name.
-var publicBaseUrl = empty(customDomainName) ? containerAppBaseUrl : 'https://${customDomainName}'
-var allowedHosts = empty(customDomainName) ? containerAppHostName : '${customDomainName};${containerAppHostName}'
+var publicBaseUrl = 'https://${normalizedCustomDomainName}'
+var allowedHosts = '${normalizedCustomDomainName};${containerAppHostName}'
 
 // The Front Door profile and DNS zone may live in other subscriptions of the same tenant, for example a
 // shared edge subscription and a shared DNS subscription.
-var useFrontDoor = !empty(frontDoorProfileName) && !empty(customDomainName)
+var useFrontDoor = !empty(frontDoorProfileName)
+
+// A deployment replaces the app's ingress settings, so a host name bound outside the template is removed
+// by the next provision unless it's declared here.
+var containerAppCustomDomains = !useFrontDoor && !empty(customDomainCertificateId) ? [
+  {
+    name: normalizedCustomDomainName
+    certificateId: customDomainCertificateId
+    bindingType: 'SniEnabled'
+  }
+] : []
 var frontDoorSubscription = empty(frontDoorSubscriptionId) ? subscription().subscriptionId : frontDoorSubscriptionId
 var frontDoorResourceGroup = empty(frontDoorResourceGroupName) ? resourceGroup().name : frontDoorResourceGroupName
 var useFrontDoorDns = useFrontDoor && !empty(dnsZoneName)
@@ -392,6 +370,9 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
     managedEnvironmentId: containerAppsEnvironment.id
     configuration: {
       activeRevisionsMode: 'Single'
+      // The public placeholder image keeps initial provisioning independent of ACR. The registry uses
+      // the user-assigned identity because its AcrPull grant can exist before the app is created; a
+      // system-assigned identity only exists once the app does, which stalls the first provision.
       registries: [
         {
           server: containerRegistry.properties.loginServer
@@ -403,22 +384,8 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
         allowInsecure: false
         targetPort: 8080
         transport: 'auto'
+        customDomains: containerAppCustomDomains
       }
-      // The public placeholder image keeps initial provisioning independent of ACR. The registry uses
-      // the user-assigned identity because its AcrPull grant can exist before the app is created; a
-      // system-assigned identity only exists once the app does, which stalls the first provision.
-      secrets: [
-        {
-          name: 'entra-client-secret'
-          keyVaultUrl: '${keyVault.properties.vaultUri}secrets/entra-client-secret'
-          identity: containerAppIdentity.id
-        }
-        {
-          name: 'jwt-signing-secret'
-          keyVaultUrl: '${keyVault.properties.vaultUri}secrets/jwt-signing-secret'
-          identity: containerAppIdentity.id
-        }
-      ]
     }
     template: {
       containers: [
@@ -436,21 +403,11 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
             { name: 'CosmosDb__AccountEndpoint', value: cosmosAccount.properties.documentEndpoint }
             { name: 'CosmosDb__DatabaseName', value: 'devbrain' }
             { name: 'CosmosDb__ContainerName', value: 'documents' }
-            { name: 'CosmosDb__OAuthContainerName', value: 'oauth_state' }
-            // Namespaces OAuth records in the shared oauth_state container. Kept as `v2:` so existing
-            // deployments keep their live sessions; changing it signs every client out.
-            { name: 'CosmosDb__OAuthKeyPrefix', value: 'v2:' }
             { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', value: applicationInsights.properties.ConnectionString }
             { name: 'OAuth__BaseUrl', value: publicBaseUrl }
             { name: 'FrontDoor__Id', value: useFrontDoor ? frontDoor!.outputs.frontDoorId : '' }
-            { name: 'OAuth__EntraTenantId', value: entraTenantId }
-            { name: 'OAuth__EntraClientId', value: entraClientId }
-            { name: 'OAuth__EntraClientSecret', secretRef: 'entra-client-secret' }
-            { name: 'OAuth__JwtSigningSecret', secretRef: 'jwt-signing-secret' }
-            { name: 'OAuth__AccessTokenLifetimeMinutes', value: oauthAccessTokenLifetimeMinutes }
-            { name: 'OAuth__RefreshReplayLifetimeMinutes', value: oauthRefreshReplayLifetimeMinutes }
-            { name: 'DataProtection__BlobUri', value: '${storageAccount.properties.primaryEndpoints.blob}dataprotection-keys-v2/keys.xml' }
-            { name: 'DataProtection__KeyVaultKeyUri', value: '${keyVault.properties.vaultUri}keys/data-protection-key' }
+            { name: 'OAuth__EntraTenantId', value: effectiveTenantId }
+            { name: 'OAuth__EntraClientId', value: effectiveEntraClientId }
             { name: 'RateLimit__PermitLimit', value: '120' }
             { name: 'RateLimit__WindowSeconds', value: '60' }
             { name: 'Server__MaxRequestBodySizeBytes', value: '4194304' }
@@ -512,11 +469,6 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
   }
   dependsOn: [
     containerAppIdentityAcrPullRole
-    containerAppStorageBlobDataOwnerRole
-    containerAppKeyVaultCryptoUserRole
-    containerAppKeyVaultSecretsUserRole
-    entraClientSecret
-    jwtSigningSecret
   ]
 }
 
@@ -548,46 +500,20 @@ resource containerAppIdentityAcrPullRole 'Microsoft.Authorization/roleAssignment
   }
 }
 
-resource containerAppStorageBlobDataOwnerRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(storageAccount.id, containerAppIdentity.id, 'b7e6dc6d-f1e8-4753-8033-0f276bb0955b')
-  scope: storageAccount
-  properties: {
-    principalId: containerAppIdentity.properties.principalId
-    principalType: 'ServicePrincipal'
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'b7e6dc6d-f1e8-4753-8033-0f276bb0955b')
-  }
-}
-
 // Cosmos native SQL role assignments do not accept principalType. A newly-created managed
 // identity can therefore be rejected while it is still replicating through Entra. The azd
 // postprovision hook creates this deterministic assignment with a bounded, idempotent retry.
-
-resource containerAppKeyVaultCryptoUserRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(keyVault.id, containerAppIdentity.id, '12338af0-0e69-4776-bea7-57ae8d297424')
-  scope: keyVault
-  properties: {
-    principalId: containerAppIdentity.properties.principalId
-    principalType: 'ServicePrincipal'
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '12338af0-0e69-4776-bea7-57ae8d297424')
-  }
-}
-
-resource containerAppKeyVaultSecretsUserRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(keyVault.id, containerAppIdentity.id, '4633458b-17de-408a-b874-0445c86b69e6')
-  scope: keyVault
-  properties: {
-    principalId: containerAppIdentity.properties.principalId
-    principalType: 'ServicePrincipal'
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '4633458b-17de-408a-b874-0445c86b69e6')
-  }
-}
 
 // ─── Outputs ─────────────────────────────────────────────────────────────────
 
 output AZURE_CONTAINER_APP_URL string = containerAppBaseUrl
 output DEVBRAIN_PUBLIC_URL string = publicBaseUrl
 output DEVBRAIN_MCP_URL string = '${publicBaseUrl}/mcp'
-output OAUTH_REDIRECT_URI string = '${publicBaseUrl}/callback'
+output ENTRA_APPLICATION_ID_URI string = '${publicBaseUrl}/mcp'
+output ENTRA_SCOPE string = '${publicBaseUrl}/mcp/${entraScopeName}'
+output ENTRA_TENANT_ID string = effectiveTenantId
+output ENTRA_SERVER_CLIENT_ID string = effectiveEntraClientId
+output ENTRA_MCP_CLIENT_ID string = manageEntraApps ? mcpClientApp!.appId : ''
 output FRONT_DOOR_ENDPOINT_HOST_NAME string = useFrontDoor ? frontDoor!.outputs.endpointHostName : ''
 output FRONT_DOOR_DOMAIN_VALIDATION_TOKEN string = useFrontDoor ? frontDoor!.outputs.customDomainValidationToken : ''
 output AZURE_CONTAINER_REGISTRY_NAME string = containerRegistry.name
@@ -596,9 +522,6 @@ output AZURE_CONTAINER_APP_IDENTITY_PRINCIPAL_ID string = containerAppIdentity.p
 output AZURE_CONTAINER_APP_COSMOS_ROLE_ASSIGNMENT_ID string = containerAppCosmosRoleAssignmentName
 output AZURE_COSMOS_ACCOUNT_ID string = cosmosAccount.id
 output AZURE_COSMOS_ACCOUNT_NAME string = cosmosAccount.name
-output AZURE_KEY_VAULT_NAME string = keyVault.name
 output AZURE_LOG_ANALYTICS_WORKSPACE_ID string = logAnalyticsWorkspace.id
 output AZURE_RESOURCE_GROUP string = resourceGroup().name
 output COSMOS_ACCOUNT_ENDPOINT string = cosmosAccount.properties.documentEndpoint
-output KEY_VAULT_NAME string = keyVault.name
-output KEY_VAULT_URI string = keyVault.properties.vaultUri
