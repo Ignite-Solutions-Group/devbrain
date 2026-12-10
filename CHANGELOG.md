@@ -29,6 +29,10 @@ DevBrain 3.0 removes its built-in OAuth server. MCP clients now sign in to Micro
 - Updated to .NET 11 (`net11.0`, C# 15, and the `11.0` SDK and ASP.NET Core container images) and `ModelContextProtocol.AspNetCore` 2.4.1.
 - The Front Door WAF path allow list now permits only `/mcp`, `/.well-known/*`, and `/healthz`.
 
+### Fixed
+
+- Optional tool parameters can now be left out of a call. The server published them as required in `tools/list` and refused a call that omitted one, so a client had to send `null` for each. This affected `project` on every tool, `tags`, `prefix`, `separator`, `expectedOccurrences`, `caseSensitive`, `add`, `remove`, and the `content` and `contentHash` parameters of `CompareDocument`.
+
 ### Removed
 
 - Removed the Key Vault, the storage account and its Data Protection key ring, and the Cosmos DB `oauth_state` container from the template. The server no longer holds a client secret, a signing key, or any sign-in state. Existing deployments keep these resources until you delete them.

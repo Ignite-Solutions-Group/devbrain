@@ -83,7 +83,7 @@ public sealed class DocumentToolResultTests
         }
     }
 
-    private sealed class SingleDocumentStore(BrainDocument document) : IDocumentStore
+    internal sealed class SingleDocumentStore(BrainDocument document) : IDocumentStore
     {
         public BrainDocument Document { get; private set; } = document;
 
