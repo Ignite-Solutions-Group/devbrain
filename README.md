@@ -35,11 +35,18 @@ DevBrain is the only approach that gives every AI tool (Claude, Copilot, Codex, 
 
 ```
 ┌──────────────────┐   ┌──────────────────┐   ┌──────────────────┐
-│ Claude Code CLI  │   │  Claude Desktop  │   │  Codex / Others  │
+│      Claude      │   │     ChatGPT      │   │ VS Code, Codex,  │
+│ apps, Claude Code│   │                  │   │ OpenCode, others │
 └─────────┬────────┘   └─────────┬────────┘   └─────────┬────────┘
           │                      │                      │
           └──────────────────────┼──────────────────────┘
+                                 │                 ┌──────────────────────┐
+                                 │◄── sign-in ────►│  Microsoft Entra ID  │
+                                 │                 └──────────────────────┘
                                  │  MCP (Streamable HTTP), Entra access token
+                        ┌────────▼─────────┐
+                        │   Front Door     │ ← Optional: WAF in front of your host name
+                        └────────┬─────────┘
                         ┌────────▼─────────┐
                         │ Container Apps   │ ← ASP.NET Core + MCP SDK
                         │  (DevBrain 3.0)  │   Validates Microsoft Entra tokens
@@ -206,6 +213,7 @@ Every MCP client signs in through this one public client registration. It has no
    | OpenCode and `scripts/get-access-token.ps1` | `http://localhost/callback` |
    | VS Code / GitHub Copilot | `http://127.0.0.1:33418/`. The portal's redirect URI box rejects it, so add it in the registration's **Manifest**. |
    | ChatGPT / Codex app | The **Callback URL** ChatGPT shows when you create the app, of the form `https://chatgpt.com/connector/oauth/<id>`. Each ChatGPT app has its own. |
+   | Codex CLI | The URI Entra names when the first sign-in fails, of the form `http://127.0.0.1:<port>/callback/<id>`. Add it in the **Manifest**. |
 
    Entra ignores the port on `http://localhost` redirect URIs, so clients that listen on a random port work.
 2. Copy this registration's **Application (client) ID**. It's the client ID your MCP clients use.
@@ -574,7 +582,8 @@ Keys use colon as the separator (e.g. `acme-platform:sprint:license-sync`). **Wr
 5. Call it with a token. An MCP client can't complete the sign-in against `localhost`, because Entra only issues tokens for the registration's Application ID URI, which is the dev environment's public MCP URL. The local server accepts any token issued for that registration, so get one and send it as a bearer token. `scripts/get-access-token.ps1` signs you in through the dev environment's MCP client registration, the way an MCP client does, and returns the access token:
    ```powershell
    $token = ./scripts/get-access-token.ps1 -TenantId '<tenant-guid>' -ClientId '<dev-mcp-client-id>' -McpUrl 'https://<dev-host>/mcp'
-   claude mcp add --transport http devbrain-local http://localhost:5000/mcp --header "Authorization: Bearer $token"
+   $headers = @{ Authorization = "Bearer $token"; Accept = 'application/json, text/event-stream'; 'MCP-Protocol-Version' = '2025-06-18' }
+   Invoke-WebRequest http://localhost:5000/mcp -Method Post -Headers $headers -ContentType 'application/json' -Body '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' | Select-Object -ExpandProperty Content
    ```
    The token lasts about an hour. Run the script again for a new one.
 
