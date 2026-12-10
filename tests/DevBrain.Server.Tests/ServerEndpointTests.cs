@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.Net;
 using System.Net.Http.Json;
@@ -6,18 +7,24 @@ using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Azure.Monitor.OpenTelemetry.AspNetCore;
 using DevBrain.Server.Authentication;
 using DevBrain.Server.Tools;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.IdentityModel.JsonWebTokens;
 using Microsoft.IdentityModel.Protocols;
 using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 using Microsoft.IdentityModel.Tokens;
 using ModelContextProtocol.Server;
+using OpenTelemetry.Trace;
 
 namespace DevBrain.Server.Tests;
 
@@ -451,21 +458,64 @@ public sealed class ServerEndpointTests : IClassFixture<DevBrainWebApplicationFa
     }
 
     [Fact]
-    public async Task ServerWithTelemetryEnabled_StartsAndServesRequests()
+    public async Task ServerWithTelemetryEnabled_ExportsRequestTelemetry()
     {
-        // Nothing listens on this endpoint. The test covers the telemetry packages loading and instrumenting
-        // a request, which is where a mismatched OpenTelemetry or Azure Monitor version fails.
-        const string connectionString =
-            "InstrumentationKey=00000000-0000-0000-0000-000000000000;IngestionEndpoint=https://localhost:1/;LiveEndpoint=https://localhost:1/";
-        using var client = _factory
-            .WithWebHostBuilder(builder => builder.UseSetting("APPLICATIONINSIGHTS_CONNECTION_STRING", connectionString))
-            .CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
+        // A loopback stand-in for the Application Insights ingestion endpoint. Exporting a request to it runs
+        // the whole OpenTelemetry and Azure Monitor path, which is where mismatched package versions fail.
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var ingested = new ConcurrentQueue<string>();
+        var ingestionBuilder = WebApplication.CreateSlimBuilder();
+        ingestionBuilder.WebHost.UseUrls("http://127.0.0.1:0");
+        ingestionBuilder.Logging.ClearProviders();
+        await using var ingestion = ingestionBuilder.Build();
+        ingestion.Run(async context =>
+        {
+            using var body = new MemoryStream();
+            await context.Request.Body.CopyToAsync(body, context.RequestAborted);
+            if (body.Length > 0)
+            {
+                ingested.Enqueue($"{context.Request.Method} {context.Request.Path}");
+            }
 
-        using var health = await client.GetAsync("/healthz", TestContext.Current.CancellationToken);
+            await context.Response.WriteAsJsonAsync(
+                new { itemsReceived = 1, itemsAccepted = 1, errors = Array.Empty<object>() },
+                context.RequestAborted);
+        });
+        await ingestion.StartAsync(cancellationToken);
+        var ingestionUrl = ingestion.Urls.Single();
+
+        var connectionString =
+            $"InstrumentationKey=00000000-0000-0000-0000-000000000000;IngestionEndpoint={ingestionUrl}/;LiveEndpoint={ingestionUrl}/";
+        await using var factory = _factory.WithWebHostBuilder(builder =>
+        {
+            builder.UseSetting("APPLICATIONINSIGHTS_CONNECTION_STRING", connectionString);
+            builder.ConfigureTestServices(services => services.Configure<AzureMonitorOptions>(options =>
+            {
+                // Keep the test off the disk and off the timer-driven Live Metrics channel.
+                options.DisableOfflineStorage = true;
+                options.EnableLiveMetrics = false;
+                options.TracesPerSecond = null;
+                options.SamplingRatio = 1.0F;
+            }));
+        });
+        using var client = factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
+
+        using var health = await client.GetAsync("/healthz", cancellationToken);
         Assert.Equal(HttpStatusCode.OK, health.StatusCode);
 
-        using var unauthenticated = await client.PostAsync("/mcp", JsonContent.Create(new { }), TestContext.Current.CancellationToken);
+        using var unauthenticated = await client.PostAsync("/mcp", JsonContent.Create(new { }), cancellationToken);
         Assert.Equal(HttpStatusCode.Unauthorized, unauthenticated.StatusCode);
+
+        // The server records a request just after it sends the response, so flush until the export arrives.
+        var tracerProvider = factory.Services.GetRequiredService<TracerProvider>();
+        var deadline = DateTime.UtcNow.AddSeconds(15);
+        while (!ingested.Contains("POST /v2.1/track") && DateTime.UtcNow < deadline)
+        {
+            Assert.True(tracerProvider.ForceFlush(10_000));
+            await Task.Delay(50, cancellationToken);
+        }
+
+        Assert.Contains("POST /v2.1/track", ingested);
     }
 
     private static void AssertInvalidToken(HttpResponseMessage response)

@@ -21,8 +21,14 @@
 
   <!--
     Not used directly. The packages above ask for older versions of these, and NuGet resolves the lowest
-    version that satisfies them, so each is lifted to its current release here. Microsoft.Bcl.Cryptography
-    below 11.0.1 is affected by CVE-2026-128145.
+    version that satisfies them, so each is lifted to its current release here.
+
+    Microsoft.Bcl.Cryptography: Microsoft.IdentityModel.Tokens asks for 10.0.2, which CVE-2026-128145 affects.
+
+    OpenTelemetry.PersistentStorage.FileSystem stays at 1.2.0 on purpose. With 1.3.0, the Azure Monitor
+    exporter can't create its offline storage directory in the Linux container, so telemetry is dropped
+    instead of buffered when ingestion is unreachable. Move it only together with an exporter release
+    that was built against it.
   -->
   <ItemGroup>
     <PackageReference Include="Azure.Monitor.OpenTelemetry.Exporter" Version="1.10.0" />
@@ -32,7 +38,7 @@
     <PackageReference Include="OpenTelemetry.Extensions.Hosting" Version="1.21.0" />
     <PackageReference Include="OpenTelemetry.Instrumentation.AspNetCore" Version="1.21.0" />
     <PackageReference Include="OpenTelemetry.Instrumentation.Http" Version="1.21.0" />
-    <PackageReference Include="OpenTelemetry.PersistentStorage.FileSystem" Version="1.3.0" />
+    <PackageReference Include="OpenTelemetry.PersistentStorage.FileSystem" Version="1.2.0" />
   </ItemGroup>
 
 </Project>
