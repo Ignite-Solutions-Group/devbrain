@@ -35,11 +35,18 @@ DevBrain is the only approach that gives every AI tool (Claude, Copilot, Codex, 
 
 ```
 ┌──────────────────┐   ┌──────────────────┐   ┌──────────────────┐
-│ Claude Code CLI  │   │  Claude Desktop  │   │  Codex / Others  │
+│      Claude      │   │     ChatGPT      │   │ VS Code, Codex,  │
+│ apps, Claude Code│   │                  │   │ OpenCode, others │
 └─────────┬────────┘   └─────────┬────────┘   └─────────┬────────┘
           │                      │                      │
           └──────────────────────┼──────────────────────┘
+                                 │                 ┌──────────────────────┐
+                                 │◄── sign-in ────►│  Microsoft Entra ID  │
+                                 │                 └──────────────────────┘
                                  │  MCP (Streamable HTTP), Entra access token
+                        ┌────────▼─────────┐
+                        │   Front Door     │ ← Optional: WAF in front of your host name
+                        └────────┬─────────┘
                         ┌────────▼─────────┐
                         │ Container Apps   │ ← ASP.NET Core + MCP SDK
                         │  (DevBrain 3.0)  │   Validates Microsoft Entra tokens
@@ -105,7 +112,7 @@ It also creates two Entra app registrations, through the [Microsoft Graph Bicep 
 | `DevBrain (<env-name>)` | The server. Its Application ID URI is the MCP URL, and it defines the `documents.readwrite` scope and the `DevBrain.User` app role. It has no secret and no redirect URI, and its enterprise application requires user assignment. |
 | `DevBrain MCP Client (<env-name>)` | A public client with no secret that every MCP client signs in through. MCP clients can't register themselves with Entra, so you give them this registration's client ID. It's pre-authorized for the scope, so users aren't asked to consent. |
 
-The client registration starts with the redirect URIs for Claude Code (`http://localhost/callback`), VS Code (`http://127.0.0.1:33418/`), and Claude (`https://claude.ai/api/mcp/auth_callback`). To add others, such as the callback URL ChatGPT shows for its app, set them before provisioning and provision again whenever the list changes:
+The client registration starts with the redirect URIs for Claude (`https://claude.ai/api/mcp/auth_callback`), VS Code (`http://127.0.0.1:33418/`), and clients that receive the sign-in on a local `/callback` address, such as OpenCode and `scripts/get-access-token.ps1` (`http://localhost/callback`). It also includes a bare `http://localhost` for clients that listen on the loopback root. To add others, such as the callback URL ChatGPT shows for its app, set them before provisioning and provision again whenever the list changes:
 
 ```powershell
 azd env set ENTRA_CLIENT_REDIRECT_URIS "https://chatgpt.com/connector/oauth/<id>"   # comma-separated
@@ -202,10 +209,12 @@ Every MCP client signs in through this one public client registration. It has no
 
    | Client | Redirect URI |
    |--------|--------------|
-   | Claude Code | `http://localhost/callback` |
-   | Claude (claude.ai, desktop, mobile) | `https://claude.ai/api/mcp/auth_callback` |
+   | Claude (claude.ai, desktop, mobile, Claude Code) | `https://claude.ai/api/mcp/auth_callback` |
+   | OpenCode and `scripts/get-access-token.ps1` | `http://localhost/callback` |
+   | Clients that listen on the loopback root | `http://localhost` |
    | VS Code / GitHub Copilot | `http://127.0.0.1:33418/`. The portal's redirect URI box rejects it, so add it in the registration's **Manifest**. |
    | ChatGPT / Codex app | The **Callback URL** ChatGPT shows when you create the app, of the form `https://chatgpt.com/connector/oauth/<id>`. Each ChatGPT app has its own. |
+   | Codex CLI | The URI Entra names when the first sign-in fails, of the form `http://127.0.0.1:<port>/callback/<id>`. Add it in the **Manifest**. |
 
    Entra ignores the port on `http://localhost` redirect URIs, so clients that listen on a random port work.
 2. Copy this registration's **Application (client) ID**. It's the client ID your MCP clients use.
@@ -242,7 +251,7 @@ az rest --method PATCH --uri "https://graph.microsoft.com/v1.0/applications/$($a
 
 # The public client registration that MCP clients sign in through
 $client = az ad app create --display-name 'DevBrain MCP Client' --sign-in-audience AzureADMyOrg `
-    --public-client-redirect-uris 'http://localhost/callback' 'http://127.0.0.1:33418/' 'https://claude.ai/api/mcp/auth_callback' | ConvertFrom-Json
+    --public-client-redirect-uris 'http://localhost/callback' 'http://localhost' 'http://127.0.0.1:33418/' 'https://claude.ai/api/mcp/auth_callback' | ConvertFrom-Json
 az ad sp create --id $client.appId | Out-Null
 
 # Pre-authorize the client for the scope
@@ -318,7 +327,7 @@ DevBrain 3.0 removes its built-in OAuth server. Clients now sign in to Entra dir
    - **Keep the existing registration.** `ENTRA_CLIENT_ID` is already set in the azd environment, so the template leaves Entra alone. On the existing DevBrain registration, set the token version to `2`, set the Application ID URI, and add the `documents.readwrite` scope. Then create the client registration and pre-authorize it. [Managing the Entra registrations yourself](#managing-the-entra-registrations-yourself) has each step. The `DevBrain.User` role and its assignments stay as they are.
    - **Let the template create new ones.** Run `azd env set ENTRA_CLIENT_ID ""`. Provisioning then creates both registrations in the subscription's tenant and points the server at that tenant, whatever `ENTRA_TENANT_ID` holds. You then assign people the **DevBrain User** role on the new enterprise application (deploy step 2). Delete the old registration during cleanup.
 3. **Deploy before you provision.** Run `azd deploy` first, then `azd env set CUSTOM_DOMAIN_NAME <host>` if it isn't set, then `azd provision`. If the host name is bound directly to the Container App rather than served by Front Door, set `CUSTOM_DOMAIN_CERTIFICATE_ID` before that provision (deploy step 3), or the provision removes the binding. Don't run `azd up` or `azd provision` first: provisioning removes settings the 2.x image needs to start, so a 2.x revision created by it never becomes healthy. The 2.x revision keeps answering for about a minute after `azd deploy` finishes, while the new revision takes over.
-4. **Clients.** Remove DevBrain from each MCP client and add it again with the client ID (see [Configure Your MCP Client](#configure-your-mcp-client)). Tokens issued by 2.x stop working as soon as 3.0 is deployed.
+4. **Clients.** Remove DevBrain from each MCP client and add it again with the client ID (see [Configure Your MCP Client](#configure-your-mcp-client)). In Claude Code, remove the 2.x server entry and add nothing: the Claude connector covers it. Tokens issued by 2.x stop working as soon as 3.0 is deployed.
 5. **Cleanup.** Provisioning is incremental, so it doesn't delete what it no longer manages. Once clients are connected, delete:
    - the `kvdevbrain<token>` Key Vault. It has purge protection, so it stays soft-deleted for 90 days.
    - the `sadevbrain<token>` storage account
@@ -341,19 +350,13 @@ To upgrade from 1.x (Azure Functions), move to 2.1 first by following the [2.1.0
 
 Every client needs two values: the MCP URL (`azd env get-value DEVBRAIN_MCP_URL`) and the client ID of the **DevBrain MCP Client** registration (`azd env get-value ENTRA_MCP_CLIENT_ID`). The client ID isn't a secret. No client needs a client secret, an API key, or a local proxy.
 
-Each client's redirect URI must be on that registration. If sign-in fails with a redirect URI error from Entra (`AADSTS50011`), add the URI the error shows: through `ENTRA_CLIENT_REDIRECT_URIS` and `azd provision` when the template created the registration, or under **Mobile and desktop applications** in the portal when you manage it yourself.
+Each client's redirect URI must be on that registration. If sign-in fails with a redirect URI error from Entra (`AADSTS50011`), add the URI the error shows: through `ENTRA_CLIENT_REDIRECT_URIS` and `azd provision` when the template created the registration, or under **Mobile and desktop applications** in the portal when you manage it yourself. The portal rejects `http://127.0.0.1` URIs, so add those in the registration's **Manifest**.
 
-### Claude Code CLI
-
-```bash
-claude mcp add --transport http --client-id <CLIENT_ID> devbrain https://devbrain.contoso.com/mcp
-```
-
-Run `/mcp` in Claude Code, select `devbrain`, and sign in. Later sessions reuse the stored token.
-
-### Claude Desktop / Claude Mobile / Claude.ai Web
+### Claude (claude.ai, desktop, mobile, and Claude Code)
 
 Add a custom connector with the MCP URL. Open **Advanced settings**, enter the client ID, and leave the client secret empty. Then connect and sign in.
+
+The connector belongs to your Claude account, so every Claude client signed in to that account uses it, Claude Code included. There's nothing to add in the Claude Code CLI.
 
 ### ChatGPT / Codex app
 
@@ -378,6 +381,46 @@ Add the server to `mcp.json` (**MCP: Open User Configuration**):
 ```
 
 Start the server from `mcp.json` and sign in. VS Code receives the sign-in on `http://127.0.0.1:33418/`, which the template registers. If Entra reports a redirect URI mismatch, add the URI it names. The portal's redirect URI box doesn't accept `http://127.0.0.1` URIs; `ENTRA_CLIENT_REDIRECT_URIS` and the registration's manifest do.
+
+### OpenCode
+
+Add the server to `opencode.json`:
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "devbrain": {
+        "type": "remote",
+        "url": "https://devbrain.contoso.com/mcp",
+        "oauth": {
+          "client_id": "<CLIENT_ID>",
+          "redirect_uri": "http://localhost:19876/callback",
+          "callback_port": 19876
+        }
+      }
+    }
+  }
+}
+```
+
+Then run `opencode mcp auth devbrain` and sign in. The `redirect_uri` matters: OpenCode's default callback isn't on the client registration, and `http://localhost/callback` on any port is. Older OpenCode configurations put the server directly under `mcp` and name the keys `clientId`, `redirectUri`, and `callbackPort`.
+
+### Codex CLI
+
+Add the server to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.devbrain]
+url = "https://devbrain.contoso.com/mcp"
+scopes = ["https://devbrain.contoso.com/mcp/documents.readwrite"]
+
+[mcp_servers.devbrain.oauth]
+client_id = "<CLIENT_ID>"
+callback_port = 9876
+```
+
+`scopes` is the MCP URL followed by `/documents.readwrite`, so the host name appears in both `url` and `scopes`. Then run `codex mcp login devbrain`. Codex receives the sign-in on `http://127.0.0.1:<callback_port>/callback/<id>`, where the ID is one Codex derives for this server, so the URI can't be registered ahead of time. The first sign-in fails with `AADSTS50011`. Add the URI that error names to the client registration and sign in again. Keep `callback_port` set, so the URI stays the same.
 
 ### Other clients
 
@@ -540,7 +583,8 @@ Keys use colon as the separator (e.g. `acme-platform:sprint:license-sync`). **Wr
 5. Call it with a token. An MCP client can't complete the sign-in against `localhost`, because Entra only issues tokens for the registration's Application ID URI, which is the dev environment's public MCP URL. The local server accepts any token issued for that registration, so get one and send it as a bearer token. `scripts/get-access-token.ps1` signs you in through the dev environment's MCP client registration, the way an MCP client does, and returns the access token:
    ```powershell
    $token = ./scripts/get-access-token.ps1 -TenantId '<tenant-guid>' -ClientId '<dev-mcp-client-id>' -McpUrl 'https://<dev-host>/mcp'
-   claude mcp add --transport http devbrain-local http://localhost:5000/mcp --header "Authorization: Bearer $token"
+   $headers = @{ Authorization = "Bearer $token"; Accept = 'application/json, text/event-stream'; 'MCP-Protocol-Version' = '2025-06-18' }
+   Invoke-WebRequest http://localhost:5000/mcp -Method Post -Headers $headers -ContentType 'application/json' -Body '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' | Select-Object -ExpandProperty Content
    ```
    The token lasts about an hour. Run the script again for a new one.
 
@@ -585,15 +629,15 @@ Before 3.0, DevBrain ran its own OAuth server with Dynamic Client Registration i
 
 ## Client compatibility
 
-DevBrain 3.0 changed how clients sign in, so the 2.x results no longer apply. This table records what has been checked against 3.0. "Documented" means Microsoft [documents the client](https://learn.microsoft.com/graph/mcp-server/get-started#supported-clients) signing in to an Entra-protected MCP server with a pre-registered public client ID, but nobody has confirmed it against DevBrain 3.0 yet.
+DevBrain 3.0 changed how clients sign in, so the 2.x results no longer apply. This table records what has been checked against 3.0.
 
 | Client | Sign-in | Status |
 |--------|---------|--------|
-| Claude Code CLI | Client ID | Documented; not yet confirmed on 3.0 |
-| Claude (claude.ai, desktop, mobile) | Client ID | Confirmed on 3.0 with a claude.ai connector |
+| Claude (claude.ai, desktop, mobile, Claude Code) | Client ID | Confirmed on 3.0 with a claude.ai connector, including from Claude Code |
 | ChatGPT / Codex app | Client ID | Confirmed on 3.0 with ChatGPT |
 | VS Code / GitHub Copilot | Client ID | Confirmed on 3.0 with VS Code on Windows |
-| Codex CLI | Client ID | Not validated |
+| OpenCode | Client ID | Confirmed on 3.0 with the `redirect_uri` shown above |
+| Codex CLI | Client ID | Confirmed on 3.0, after registering the redirect URI its first sign-in names |
 | Cursor | Client ID | Not validated |
 
 ## Contributing
