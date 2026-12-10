@@ -16,7 +16,7 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: '11.0.x'
 
       - name: Restore
         run: dotnet restore
@@ -31,19 +31,20 @@ jobs:
       - name: Build infrastructure template
         run: az bicep build --file infra/main.bicep
 
-      - name: Validate provisioning hook syntax
+      - name: Validate script syntax
         shell: pwsh
         run: |
-          $tokens = $null
-          $errors = $null
-          [Management.Automation.Language.Parser]::ParseFile(
-            "$PWD/scripts/complete-container-app-provision.ps1",
-            [ref]$tokens,
-            [ref]$errors) | Out-Null
-          if ($errors.Count -gt 0) {
-            $errors | ForEach-Object { Write-Error $_ }
-            exit 1
+          $failed = $false
+          foreach ($script in Get-ChildItem "$PWD/scripts" -Filter *.ps1) {
+            $tokens = $null
+            $errors = $null
+            [Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$tokens, [ref]$errors) | Out-Null
+            foreach ($problem in $errors) {
+              Write-Host "::error file=scripts/$($script.Name)::$problem"
+              $failed = $true
+            }
           }
+          if ($failed) { exit 1 }
 
       - name: Build container image
         run: docker build --file src/DevBrain.Server/Dockerfile .

@@ -1,6 +1,7 @@
 using System.Text.Json;
 using DevBrain.Core.Models;
 using DevBrain.Core.Services;
+using DevBrain.Server.Authentication;
 using System.ComponentModel;
 using Microsoft.AspNetCore.Http;
 using ModelContextProtocol.Server;
@@ -31,8 +32,8 @@ public sealed class ServerDocumentTools
     public async Task<string> UpsertDocument(
         [Description("Document key (e.g. sprint:license-sync).")] string key,
         [Description("Raw text content of the document.")] string content,
-        [Description("Optional tags for the document.")] string[]? tags,
-        [Description("Project scope (default: \"default\"). Isolates documents by project.")] string? project)
+        [Description("Optional tags for the document.")] string[]? tags = null,
+        [Description("Project scope (default: \"default\"). Isolates documents by project.")] string? project = null)
     {
         var keyError = ValidateWriteKey(key);
         if (keyError is not null)
@@ -57,7 +58,18 @@ public sealed class ServerDocumentTools
             };
 
             var saved = await _store.UpsertAsync(document);
-            return JsonSerializer.Serialize(saved);
+
+            // Metadata only: the caller already has the body, and echoing it back costs tokens.
+            return JsonSerializer.Serialize(new
+            {
+                key = saved.Key,
+                project = saved.Project,
+                tags = saved.Tags,
+                updatedAt = saved.UpdatedAt,
+                updatedBy = saved.UpdatedBy,
+                contentHash = saved.ContentHash,
+                contentLength = saved.ContentLength ?? saved.Content.Length
+            });
         }
         catch (Exception ex)
         {
@@ -65,10 +77,10 @@ public sealed class ServerDocumentTools
         }
     }
 
-    [McpServerTool(Name = "GetDocument", ReadOnly = true, Idempotent = true), Description("Retrieve a document by key.")]
+    [McpServerTool(Name = "GetDocument", ReadOnly = true, Idempotent = true), Description("Retrieve a document by key. The document body is returned in the 'text' field.")]
     public async Task<string> GetDocument(
         [Description("Document key to retrieve.")] string key,
-        [Description("Project scope (default: \"default\").")] string? project)
+        [Description("Project scope (default: \"default\").")] string? project = null)
     {
         var document = await _store.GetAsync(key, project ?? "default");
         if (document is null)
@@ -76,13 +88,26 @@ public sealed class ServerDocumentTools
             return $"Document not found: '{key}'";
         }
 
-        return JsonSerializer.Serialize(document);
+        // The body is returned as "text", not "content". A tool result is itself wrapped in an MCP
+        // "content" array, and ChatGPT shows an empty result when the JSON inside has a top-level
+        // "content" field of its own.
+        return JsonSerializer.Serialize(new
+        {
+            key = document.Key,
+            project = document.Project,
+            text = document.Content,
+            tags = document.Tags,
+            updatedAt = document.UpdatedAt,
+            updatedBy = document.UpdatedBy,
+            contentHash = document.ContentHash,
+            contentLength = document.ContentLength ?? document.Content.Length
+        });
     }
 
     [McpServerTool(Name = "GetDocumentMetadata", ReadOnly = true, Idempotent = true), Description("Retrieve document metadata (key, project, tags, updatedAt, updatedBy, contentHash, contentLength) without the content body. Use to check whether a document exists, its size, and whether it has changed — without consuming tokens on the full content.")]
     public async Task<string> GetDocumentMetadata(
         [Description("Document key to retrieve metadata for.")] string key,
-        [Description("Project scope (default: \"default\").")] string? project)
+        [Description("Project scope (default: \"default\").")] string? project = null)
     {
         var document = await _store.GetMetadataAsync(key, project ?? "default");
         if (document is null)
@@ -105,9 +130,9 @@ public sealed class ServerDocumentTools
     [McpServerTool(Name = "CompareDocument", ReadOnly = true, Idempotent = true), Description("Compare candidate content against a stored document without retrieving the full body. Accepts either raw content (hashed server-side) or a precomputed SHA-256 hex hash. Returns whether the stored document matches, plus metadata. Use to decide whether an import or sync is needed.")]
     public async Task<string> CompareDocument(
         [Description("Document key to compare against.")] string key,
-        [Description("Candidate content to compare. Server computes its SHA-256 hash. Provide this OR contentHash, not both.")] string? content,
-        [Description("Precomputed SHA-256 hex hash of the candidate content. Provide this OR content, not both.")] string? contentHash,
-        [Description("Project scope (default: \"default\").")] string? project)
+        [Description("Candidate content to compare. Server computes its SHA-256 hash. Provide this OR contentHash, not both.")] string? content = null,
+        [Description("Precomputed SHA-256 hex hash of the candidate content. Provide this OR content, not both.")] string? contentHash = null,
+        [Description("Project scope (default: \"default\").")] string? project = null)
     {
         if (content is null && contentHash is null)
         {
@@ -153,9 +178,9 @@ public sealed class ServerDocumentTools
         [Description("Document key to edit.")] string key,
         [Description("Exact literal text to find in the document.")] string oldText,
         [Description("Replacement text to substitute for oldText. May be empty to delete the match.")] string newText,
-        [Description("Expected number of literal matches. Defaults to 1; preview refuses ambiguous edits when the actual count differs.")] int? expectedOccurrences,
-        [Description("When true, matching is case-sensitive. Defaults to false.")] bool? caseSensitive,
-        [Description("Project scope (default: \"default\").")] string? project)
+        [Description("Expected number of literal matches. Defaults to 1; preview refuses ambiguous edits when the actual count differs.")] int? expectedOccurrences = null,
+        [Description("When true, matching is case-sensitive. Defaults to false.")] bool? caseSensitive = null,
+        [Description("Project scope (default: \"default\").")] string? project = null)
     {
         if (string.IsNullOrEmpty(oldText))
         {
@@ -186,9 +211,9 @@ public sealed class ServerDocumentTools
         [Description("Exact literal text to find in the document.")] string oldText,
         [Description("Replacement text to substitute for oldText. May be empty to delete the match.")] string newText,
         [Description("Content hash returned by PreviewEditDocument. Apply fails if the stored document no longer matches this hash.")] string expectedContentHash,
-        [Description("Expected number of literal matches. Defaults to 1; apply refuses ambiguous edits when the actual count differs.")] int? expectedOccurrences,
-        [Description("When true, matching is case-sensitive. Defaults to false.")] bool? caseSensitive,
-        [Description("Project scope (default: \"default\").")] string? project)
+        [Description("Expected number of literal matches. Defaults to 1; apply refuses ambiguous edits when the actual count differs.")] int? expectedOccurrences = null,
+        [Description("When true, matching is case-sensitive. Defaults to false.")] bool? caseSensitive = null,
+        [Description("Project scope (default: \"default\").")] string? project = null)
     {
         if (string.IsNullOrEmpty(oldText))
         {
@@ -227,8 +252,8 @@ public sealed class ServerDocumentTools
 
     [McpServerTool(Name = "ListDocuments", ReadOnly = true, Idempotent = true), Description("List stored document keys, optionally filtered by prefix. If the project has no matching documents and a similarly-named project exists, a single suggestion entry (key \"_suggestion\") is returned instead.")]
     public async Task<string> ListDocuments(
-        [Description("Optional key prefix to filter by (e.g. sprint:).")] string? prefix,
-        [Description("Project scope (default: \"default\").")] string? project)
+        [Description("Optional key prefix to filter by (e.g. sprint:).")] string? prefix = null,
+        [Description("Project scope (default: \"default\").")] string? project = null)
     {
         var documents = await _store.ListAsync(project ?? "default", prefix);
 
@@ -236,7 +261,7 @@ public sealed class ServerDocumentTools
         {
             return JsonSerializer.Serialize(new[]
             {
-                new { key = documents[0].Key, content = documents[0].Content }
+                new { key = documents[0].Key, text = documents[0].Content }
             });
         }
 
@@ -255,7 +280,7 @@ public sealed class ServerDocumentTools
     [McpServerTool(Name = "DeleteDocument", Destructive = true, Idempotent = true), Description("Delete a document by key. Idempotent — deleting a missing key returns a not-found note rather than an error. Project-scoped.")]
     public async Task<string> DeleteDocument(
         [Description("Document key to delete (e.g. sprint:old-notes).")] string key,
-        [Description("Project scope (default: \"default\").")] string? project)
+        [Description("Project scope (default: \"default\").")] string? project = null)
     {
         try
         {
@@ -282,9 +307,9 @@ public sealed class ServerDocumentTools
     public async Task<string> AppendDocument(
         [Description("Document key to append to (e.g. state:history).")] string key,
         [Description("Text to append to the existing document body.")] string content,
-        [Description("Separator inserted between existing content and the new content. Defaults to two newlines.")] string? separator,
-        [Description("Optional tags to union into the document's tag set.")] string[]? tags,
-        [Description("Project scope (default: \"default\").")] string? project)
+        [Description("Separator inserted between existing content and the new content. Defaults to two newlines.")] string? separator = null,
+        [Description("Optional tags to union into the document's tag set.")] string[]? tags = null,
+        [Description("Project scope (default: \"default\").")] string? project = null)
     {
         var keyError = ValidateWriteKey(key);
         if (keyError is not null)
@@ -329,8 +354,8 @@ public sealed class ServerDocumentTools
         [Description("Text content for this chunk.")] string content,
         [Description("Zero-based index of this chunk within the upload.")] int chunkIndex,
         [Description("Total number of chunks in this upload. Must match across all chunks of the same upload.")] int totalChunks,
-        [Description("Optional tags applied to the finalized document.")] string[]? tags,
-        [Description("Project scope (default: \"default\").")] string? project)
+        [Description("Optional tags applied to the finalized document.")] string[]? tags = null,
+        [Description("Project scope (default: \"default\").")] string? project = null)
     {
         var keyError = ValidateWriteKey(key);
         if (keyError is not null)
@@ -395,7 +420,7 @@ public sealed class ServerDocumentTools
     [McpServerTool(Name = "SearchDocuments", ReadOnly = true, Idempotent = true), Description("Full-text substring search across document keys and content. If the project has no matches and a similarly-named project exists, a single suggestion entry (key \"_suggestion\") is returned instead.")]
     public async Task<string> SearchDocuments(
         [Description("Search term to match against keys and content.")] string query,
-        [Description("Project scope (default: \"default\").")] string? project)
+        [Description("Project scope (default: \"default\").")] string? project = null)
     {
         try
         {
@@ -405,7 +430,7 @@ public sealed class ServerDocumentTools
             {
                 return JsonSerializer.Serialize(new[]
                 {
-                    new { key = documents[0].Key, content = documents[0].Content }
+                    new { key = documents[0].Key, text = documents[0].Content }
                 });
             }
 
@@ -429,9 +454,9 @@ public sealed class ServerDocumentTools
     [McpServerTool(Name = "EditTags", Destructive = true, Idempotent = true), Description("Add and/or remove tags on a document without re-emitting its content. Provide 'add' and/or 'remove' as disjoint tag lists; the server applies the diff and records updatedAt/updatedBy. Document content is untouched. A tag present in both 'add' and 'remove' is rejected.")]
     public async Task<string> EditTags(
         [Description("Document key whose tags to edit.")] string key,
-        [Description("Tags to add. Already-present tags are kept as-is (no duplicates).")] string[]? add,
-        [Description("Tags to remove. Absent tags are ignored (idempotent).")] string[]? remove,
-        [Description("Project scope (default: \"default\").")] string? project)
+        [Description("Tags to add. Already-present tags are kept as-is (no duplicates).")] string[]? add = null,
+        [Description("Tags to remove. Absent tags are ignored (idempotent).")] string[]? remove = null,
+        [Description("Project scope (default: \"default\").")] string? project = null)
     {
         var keyError = ValidateWriteKey(key);
         if (keyError is not null)
@@ -474,21 +499,6 @@ public sealed class ServerDocumentTools
         return $"Keys must use ':' as separator. Got '{key}' — did you mean '{suggested}'?";
     }
 
-    private string GetCallerIdentity()
-    {
-        var claimsPrincipal = _httpContextAccessor.HttpContext?.User;
-
-        if (claimsPrincipal?.Identity?.IsAuthenticated == true)
-        {
-            var upn = claimsPrincipal.FindFirst("preferred_username")?.Value;
-            if (!string.IsNullOrEmpty(upn))
-                return upn;
-
-            var oid = claimsPrincipal.FindFirst("oid")?.Value;
-            if (!string.IsNullOrEmpty(oid))
-                return oid;
-        }
-
-        return "unknown";
-    }
+    private string GetCallerIdentity() =>
+        EntraAuthentication.ResolveCallerIdentity(_httpContextAccessor.HttpContext?.User);
 }

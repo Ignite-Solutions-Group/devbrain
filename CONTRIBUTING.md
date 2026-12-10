@@ -5,9 +5,9 @@ Thanks for your interest in contributing to DevBrain!
 ## Local Development Setup
 
 1. **Prerequisites**
-   - [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0)
+   - [.NET 11 SDK](https://dotnet.microsoft.com/download/dotnet/11.0)
    - [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) (logged in via `az login`)
-   - A dev DevBrain environment to point at (Cosmos DB, storage, and Key Vault). The server authenticates to them with `DefaultAzureCredential`, so the key-based Cosmos DB Emulator isn't supported.
+   - A dev DevBrain environment to point at (Cosmos DB and its Entra app registration). The server authenticates to Cosmos DB with `DefaultAzureCredential`, so the key-based Cosmos DB Emulator isn't supported.
 
 2. **Clone and build**
    ```bash

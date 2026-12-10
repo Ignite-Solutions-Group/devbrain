@@ -2,7 +2,7 @@
 
 An Azure-native remote MCP server built on ASP.NET Core, Azure Container Apps, and Cosmos DB. DevBrain gives AI tools persistent, shared access to developer knowledge across projects and clients.
 
-DevBrain 2.0 uses the official [Model Context Protocol (MCP) C# SDK](https://github.com/modelcontextprotocol/csharp-sdk) and implements the [2026-07-28 revision of the MCP specification](https://modelcontextprotocol.io/specification/2026-07-28). The protocol revision is intentionally pinned here: informal references to “MCP v2” can otherwise be confused with the C# SDK’s own 2.x package version.
+DevBrain uses the official [Model Context Protocol (MCP) C# SDK](https://github.com/modelcontextprotocol/csharp-sdk) and implements the [2026-07-28 revision of the MCP specification](https://modelcontextprotocol.io/specification/2026-07-28). The protocol revision is intentionally pinned here: informal references to “MCP v2” can otherwise be confused with the C# SDK’s own 2.x package version.
 
 ## The Problem
 
@@ -39,10 +39,10 @@ DevBrain is the only approach that gives every AI tool (Claude, Copilot, Codex, 
 └─────────┬────────┘   └─────────┬────────┘   └─────────┬────────┘
           │                      │                      │
           └──────────────────────┼──────────────────────┘
-                                 │  MCP (Streamable HTTP + OAuth 2.0)
+                                 │  MCP (Streamable HTTP), Entra access token
                         ┌────────▼─────────┐
                         │ Container Apps   │ ← ASP.NET Core + MCP SDK
-                        │  (DevBrain 2.0)  │   OAuth facade (Entra-backed)
+                        │  (DevBrain 3.0)  │   Validates Microsoft Entra tokens
                         └────────┬─────────┘
                                  │  Managed Identity
                         ┌────────▼─────────┐
@@ -50,6 +50,8 @@ DevBrain is the only approach that gives every AI tool (Claude, Copilot, Codex, 
                         │     (NoSQL)      │
                         └──────────────────┘
 ```
+
+Clients sign in to Microsoft Entra ID directly. DevBrain tells them where to sign in and validates the access token on every request. It doesn't issue tokens or hold a client secret.
 
 ### Hosting defaults
 
@@ -62,109 +64,77 @@ The MCP transport is stateless, so requests do not require session affinity or a
 | Public endpoint rate limit | `120` requests per `60` seconds per replica and authenticated object ID (IP fallback) |
 | Request body limit | `4 MiB` |
 | CORS | Disabled; configure explicit origins only when a browser client requires them |
-| Public edge | Native Container Apps HTTPS FQDN; no Front Door dependency (optionally an existing Front Door profile with a custom domain and WAF) |
+| Public edge | Your own host name, bound to the Container App or published through an existing Front Door profile with a WAF |
 
 Minimum replicas are a latency/cost choice. This repository defaults to zero; latency-sensitive interactive deployments should consider one or more warm replicas, consistent with [Microsoft’s stateless MCP hosting guidance](https://techcommunity.microsoft.com/blog/appsonazureblog/mcp-just-went-stateless-%E2%80%94-what-the-2026-spec-changes-about-scaling-on-app-servic/4530222).
 
 ## Prerequisites
 
 - An Azure subscription where you can create resources and role assignments (Owner, or Contributor + User Access Administrator)
-- Permission to create an app registration in the Entra tenant whose users will sign in (Application Developer or higher), and to assign users to its enterprise application
+- Permission to create app registrations in the Entra tenant whose users will sign in (Application Developer or higher), and to assign users to an enterprise application. `azd provision` creates the registrations as you.
+- A host name for DevBrain on a domain that's [verified in that Entra tenant](https://learn.microsoft.com/entra/identity/users/domains-manage), for example `devbrain.contoso.com`. Entra requires it; see [Authentication](#authentication).
 - [Azure Developer CLI (`azd`)](https://learn.microsoft.com/azure/developer/azure-developer-cli/install-azd)
 - [Azure CLI (`az`)](https://learn.microsoft.com/cli/azure/install-azure-cli), used for the Entra and verification commands below
 - [PowerShell 7 (`pwsh`)](https://learn.microsoft.com/powershell/scripting/install/installing-powershell), which runs the cross-platform post-provision hook
-- [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0)
+- [.NET 11 SDK](https://dotnet.microsoft.com/download/dotnet/11.0)
 
 Docker isn't required locally, because `azd` builds the container image remotely in Azure Container Registry.
 
 ## Deploy
 
-DevBrain is single-tenant: one deployment serves one Entra tenant. These steps take a fresh tenant from nothing to a working MCP endpoint.
+DevBrain is single-tenant: one deployment serves one Entra tenant. These steps take a fresh tenant from nothing to a working MCP endpoint. The Entra setup follows Microsoft's guide, [Secure a Model Context Protocol server with Microsoft Entra ID](https://learn.microsoft.com/entra/agent-id/secure-mcp-server-with-entra-id).
 
-### 1. Create the Entra app registration
+Decide the public host name first. The examples use `devbrain.contoso.com`, which makes the MCP URL `https://devbrain.contoso.com/mcp`.
 
-DevBrain signs users in through one pre-registered Entra app. It asks Entra only for `openid profile offline_access`, so the app doesn't need an exposed API scope or extra API permissions.
-
-**Portal:** Entra ID → App registrations → New registration
-
-| Setting | Value |
-|---------|-------|
-| Name | `DevBrain` (any name works) |
-| Supported account types | **Accounts in this organizational directory only** (single tenant). Don't pick a multi-tenant option. |
-| Redirect URI | Leave blank for now. You'll add it in step 4, after the Container App host name exists. |
-
-Then, on the new registration:
-
-1. Copy the **Application (client) ID** and **Directory (tenant) ID** from the Overview page.
-2. **Certificates & secrets** → **New client secret**. Copy the secret **Value** now; Entra shows it only once. Note the expiry date (see [Operating notes](#operating-notes)).
-3. **App roles** → **Create app role**: display name `DevBrain User`, allowed member types **Users/Groups**, value **`DevBrain.User`**, enabled. `/mcp` rejects any caller without this role.
-4. If your tenant blocks user consent, open **API permissions** and select **Grant admin consent**. Otherwise, users consent to the basic sign-in scopes on first login.
-
-**Azure CLI equivalent:**
-
-```powershell
-az login --tenant <tenant-guid>
-$app = az ad app create --display-name DevBrain --sign-in-audience AzureADMyOrg | ConvertFrom-Json
-az ad sp create --id $app.appId | Out-Null   # creates the enterprise application used for role assignment
-$clientSecret = az ad app credential reset --id $app.appId --display-name devbrain --years 1 --query password -o tsv
-
-$roles = @(@{
-    allowedMemberTypes = @('User'); isEnabled = $true; value = 'DevBrain.User'
-    displayName = 'DevBrain User'; description = 'Can connect to DevBrain'; id = [guid]::NewGuid().ToString()
-}) | ConvertTo-Json -Depth 5 -AsArray
-Set-Content -Path approles.json -Value $roles
-az ad app update --id $app.appId --app-roles approles.json
-Remove-Item approles.json
-
-$app.appId                                     # this is ENTRA_CLIENT_ID
-```
-
-### 2. Choose who can connect
-
-Entra ID → **Enterprise applications** → `DevBrain`:
-
-1. **Users and groups** → **Add user/group** → select the people or security groups (group assignment requires Entra ID P1 or higher) → role **DevBrain User**.
-2. Recommended: **Properties** → set **Assignment required?** to **Yes**. Entra then stops unassigned users at sign-in, instead of letting them sign in and get rejected by DevBrain.
-
-Role changes take effect the next time a client's short-lived access token refreshes, not immediately.
-
-### 3. Provision the Azure resources
+### 1. Provision
 
 ```powershell
 azd init -t Ignite-Solutions-Group/devbrain
 azd auth login --tenant-id <tenant-guid>
 azd env new <env-name>                        # e.g. devbrain-prod; drives resource naming
-azd env set ENTRA_TENANT_ID <tenant-guid>
-azd env set ENTRA_CLIENT_ID <app-client-id>
-azd env set ENTRA_CLIENT_SECRET <client-secret-value>
-azd env set JWT_SIGNING_SECRET ([Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)))
+azd env set CUSTOM_DOMAIN_NAME devbrain.contoso.com
 azd provision
 ```
 
-`azd provision` creates the Container App and its environment, Azure Container Registry, Cosmos DB, Storage, Key Vault, and Log Analytics with Application Insights. It also creates the managed-identity role assignments. The two secret values seed Key Vault through secure deployment parameters, so they never appear in plain deployment history.
+`azd provision` creates the Container App and its environment, Azure Container Registry, Cosmos DB, and Log Analytics with Application Insights, along with the managed-identity role assignments. There are no secrets to supply: the server holds none.
+
+It also creates two Entra app registrations, through the [Microsoft Graph Bicep extension](https://learn.microsoft.com/graph/templates/bicep/overview-bicep-templates-for-graph):
+
+| Registration | What it is |
+|--------------|------------|
+| `DevBrain (<env-name>)` | The server. Its Application ID URI is the MCP URL, and it defines the `documents.readwrite` scope and the `DevBrain.User` app role. It has no secret and no redirect URI, and its enterprise application requires user assignment. |
+| `DevBrain MCP Client (<env-name>)` | A public client with no secret that every MCP client signs in through. MCP clients can't register themselves with Entra, so you give them this registration's client ID. It's pre-authorized for the scope, so users aren't asked to consent. |
+
+The client registration starts with the redirect URIs for Claude Code (`http://localhost/callback`), VS Code (`http://127.0.0.1:33418/`), and Claude (`https://claude.ai/api/mcp/auth_callback`). To add others, such as the callback URL ChatGPT shows for its app, set them before provisioning and provision again whenever the list changes:
+
+```powershell
+azd env set ENTRA_CLIENT_REDIRECT_URIS "https://chatgpt.com/connector/oauth/<id>"   # comma-separated
+```
+
+Add redirect URIs this way rather than in the portal. The template owns both registrations, so the next provision resets what it manages: the client's redirect URIs, and the server's Application ID URI, scope, app role, and pre-authorized client. Role assignments on the enterprise application are yours and are left alone.
 
 The post-provision hook finalizes the Container App's Cosmos DB data-role assignment. It retries while a newly created managed identity propagates through Entra, so the first deployment doesn't need a manual second provision. It's safe to rerun.
 
-`ENTRA_TENANT_ID` and `ENTRA_CLIENT_ID` stay in the azd environment, and every later `azd provision` or `azd up` re-applies them. After the first successful provision, you can clear the two bootstrap secrets from the local environment. Later provisions leave the existing Key Vault secrets unchanged:
+The registrations are created in the tenant of the Azure subscription. `azd provision --preview` doesn't list them, because the preview only covers Azure resources. To use registrations you create yourself, or a different tenant, see [Managing the Entra registrations yourself](#managing-the-entra-registrations-yourself).
+
+### 2. Choose who can connect
+
+Entra ID → **Enterprise applications** → `DevBrain (<env-name>)` → **Users and groups** → **Add user/group** → select the people or security groups (group assignment requires Entra ID P1 or higher) → role **DevBrain User**.
+
+Nobody can sign in until they're assigned. A role change takes effect when a client's current access token expires. Entra access tokens last about an hour by default.
+
+### 3. Point the host name at DevBrain
+
+Either publish through Azure Front Door (see [Optional: Azure Front Door](#optional-azure-front-door), and set its values before `azd provision`), or [bind the host name to the Container App](https://learn.microsoft.com/azure/container-apps/custom-domains-managed-certificates) with a managed certificate.
+
+If you bind it to the Container App, record the certificate afterwards. Provisioning replaces the app's ingress settings, so without this the next `azd provision` or `azd up` removes the binding:
 
 ```powershell
-azd env set ENTRA_CLIENT_SECRET ""
-azd env set JWT_SIGNING_SECRET ""
+$certificateId = az containerapp hostname list --name <container-app> --resource-group <resource-group> --query "[?name=='devbrain.contoso.com'].certificateId | [0]" -o tsv
+azd env set CUSTOM_DOMAIN_CERTIFICATE_ID $certificateId
 ```
 
-### 4. Add the redirect URI
-
-```powershell
-azd env get-value OAUTH_REDIRECT_URI    # https://ca-devbrain-<token>.<region>.azurecontainerapps.io/callback, or https://<CUSTOM_DOMAIN_NAME>/callback
-```
-
-In the portal, open the app registration → **Authentication** → **Add a platform** → **Web**, and paste that value exactly. Or use the CLI:
-
-```powershell
-az ad app update --id <app-client-id> --web-redirect-uris (azd env get-value OAUTH_REDIRECT_URI)
-```
-
-### 5. Deploy the server
+### 4. Deploy the server
 
 ```powershell
 azd deploy
@@ -172,24 +142,126 @@ azd deploy
 
 After the first deployment, `azd up` (provision + deploy) is fine for later updates.
 
-### 6. Verify
+### 5. Verify
 
 ```powershell
 $url = azd env get-value DEVBRAIN_PUBLIC_URL
-Invoke-RestMethod "$url/healthz"                                    # status: healthy
-Invoke-RestMethod "$url/.well-known/oauth-authorization-server"     # DevBrain's own issuer metadata
+Invoke-RestMethod "$url/healthz"                                  # status: healthy
+Invoke-RestMethod "$url/.well-known/oauth-protected-resource"     # resource is your MCP URL; authorization_servers is your Entra tenant
+azd env get-value ENTRA_MCP_CLIENT_ID                             # the client ID your MCP clients use
 ```
 
-Then connect a client (see [Configure Your MCP Client](#configure-your-mcp-client)) at `$url/mcp` (also available as `azd env get-value DEVBRAIN_MCP_URL`). The first tool call opens an Entra sign-in, and every write records the signed-in user's UPN in `updatedBy`.
-
-By default the Container App uses the platform-provided HTTPS host name, and `DEVBRAIN_PUBLIC_URL` is that host name. A custom domain and Azure Front Door are optional; see the next section.
-
-### Optional: custom domain and Azure Front Door
-
-DevBrain can publish through an Azure Front Door Standard or Premium profile you already have. The template adds a dedicated endpoint, route, origin, custom domain with a managed certificate, and a WAF policy to that profile. It doesn't change the profile's existing routes, WAF policies, or security policies. Set these values before `azd provision`, ideally before any client connects, because changing the public URL makes every client sign in again:
+To check the sign-in before you configure a client, get a token the way a client does and list the tools. A browser opens for the Entra sign-in:
 
 ```powershell
-azd env set CUSTOM_DOMAIN_NAME devbrain.contoso.com
+$token = ./scripts/get-access-token.ps1 -TenantId (azd env get-value ENTRA_TENANT_ID) -ClientId (azd env get-value ENTRA_MCP_CLIENT_ID) -McpUrl "$url/mcp"
+$headers = @{ Authorization = "Bearer $token"; Accept = 'application/json, text/event-stream'; 'MCP-Protocol-Version' = '2025-06-18' }
+Invoke-WebRequest "$url/mcp" -Method Post -Headers $headers -ContentType 'application/json' -Body '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' | Select-Object -ExpandProperty Content
+```
+
+Then connect a client (see [Configure Your MCP Client](#configure-your-mcp-client)) at `$url/mcp` (also available as `azd env get-value DEVBRAIN_MCP_URL`). The client opens an Entra sign-in, and every write records the signed-in user's UPN in `updatedBy`.
+
+### Managing the Entra registrations yourself
+
+Create the registrations by hand when the identity that runs `azd provision` can't create app registrations, when users sign in from a tenant other than the subscription's, or when you're keeping a registration from DevBrain 2.x. Then tell the template to use yours, and it creates none:
+
+```powershell
+azd env set ENTRA_CLIENT_ID <devbrain-server-app-client-id>
+azd env set ENTRA_TENANT_ID <tenant-guid>     # only when it isn't the subscription's tenant
+```
+
+#### The DevBrain server registration
+
+This registration represents the DevBrain server. It has no client secret and no redirect URI.
+
+**Portal:** Entra ID → App registrations → New registration
+
+| Setting | Value |
+|---------|-------|
+| Name | `DevBrain` (any name works) |
+| Supported account types | **Accounts in this organizational directory only** (single tenant). Don't pick a multi-tenant option. |
+| Redirect URI | Leave blank |
+
+Then, on the new registration:
+
+1. Copy the **Application (client) ID** and **Directory (tenant) ID** from the Overview page.
+2. **Manifest** → set `requestedAccessTokenVersion` (under `api`) to `2`, and save. DevBrain accepts v2 access tokens only, and some tenants require this before they allow the next step.
+3. **Expose an API** → **Application ID URI** → **Add**, and set it to the MCP URL, `https://devbrain.contoso.com/mcp`, with no trailing slash. Entra rejects the URI unless the domain is verified in the tenant.
+4. **Expose an API** → **Add a scope**: scope name **`documents.readwrite`**, who can consent **Admins only**, and any display names and descriptions.
+5. **App roles** → **Create app role**: display name `DevBrain User`, allowed member types **Users/Groups**, value **`DevBrain.User`**, enabled. `/mcp` rejects any caller without this role.
+
+Keep this registration a pure API: don't add redirect URIs or a client secret to it. Clients sign in through the separate client registration.
+
+#### The MCP client registration
+
+Every MCP client signs in through this one public client registration. It has no secret.
+
+**Portal:** Entra ID → App registrations → New registration, named `DevBrain MCP Client`, single tenant.
+
+1. **Authentication** → **Add a platform** → **Mobile and desktop applications**, and add the redirect URI of each client you plan to use. Don't add them under **Web**: Entra then expects a client secret.
+
+   | Client | Redirect URI |
+   |--------|--------------|
+   | Claude Code | `http://localhost/callback` |
+   | Claude (claude.ai, desktop, mobile) | `https://claude.ai/api/mcp/auth_callback` |
+   | VS Code / GitHub Copilot | `http://127.0.0.1:33418/`. The portal's redirect URI box rejects it, so add it in the registration's **Manifest**. |
+   | ChatGPT / Codex app | The **Callback URL** ChatGPT shows when you create the app, of the form `https://chatgpt.com/connector/oauth/<id>`. Each ChatGPT app has its own. |
+
+   Entra ignores the port on `http://localhost` redirect URIs, so clients that listen on a random port work.
+2. Copy this registration's **Application (client) ID**. It's the client ID your MCP clients use.
+3. Back on the **DevBrain** registration: **Expose an API** → **Add a client application**, paste the client app's ID, and tick the `documents.readwrite` scope. Pre-authorizing the client means users aren't asked to consent.
+
+**Azure CLI equivalent of both registrations:**
+
+```powershell
+az login --tenant <tenant-guid>
+$mcpUrl = 'https://devbrain.contoso.com/mcp'
+$scopeId = [guid]::NewGuid().ToString()
+
+# The DevBrain server registration
+$api = az ad app create --display-name DevBrain --sign-in-audience AzureADMyOrg | ConvertFrom-Json
+az ad sp create --id $api.appId | Out-Null   # creates the enterprise application used for role assignment
+@{
+    identifierUris = @($mcpUrl)
+    api = @{
+        requestedAccessTokenVersion = 2
+        oauth2PermissionScopes = @(@{
+            id = $scopeId; value = 'documents.readwrite'; type = 'Admin'; isEnabled = $true
+            adminConsentDisplayName = 'Read and write DevBrain documents'
+            adminConsentDescription = 'Read and write DevBrain documents as the signed-in user.'
+            userConsentDisplayName = 'Read and write DevBrain documents'
+            userConsentDescription = 'Read and write DevBrain documents on your behalf.'
+        })
+    }
+    appRoles = @(@{
+        id = [guid]::NewGuid().ToString(); value = 'DevBrain.User'; isEnabled = $true
+        displayName = 'DevBrain User'; description = 'Can connect to DevBrain'; allowedMemberTypes = @('User')
+    })
+} | ConvertTo-Json -Depth 6 | Set-Content api.json
+az rest --method PATCH --uri "https://graph.microsoft.com/v1.0/applications/$($api.id)" --headers 'Content-Type=application/json' --body '@api.json'
+
+# The public client registration that MCP clients sign in through
+$client = az ad app create --display-name 'DevBrain MCP Client' --sign-in-audience AzureADMyOrg `
+    --public-client-redirect-uris 'http://localhost/callback' 'http://127.0.0.1:33418/' 'https://claude.ai/api/mcp/auth_callback' | ConvertFrom-Json
+az ad sp create --id $client.appId | Out-Null
+
+# Pre-authorize the client for the scope
+@{ api = @{ preAuthorizedApplications = @(@{ appId = $client.appId; delegatedPermissionIds = @($scopeId) }) } } |
+    ConvertTo-Json -Depth 6 | Set-Content preauthorize.json
+az rest --method PATCH --uri "https://graph.microsoft.com/v1.0/applications/$($api.id)" --headers 'Content-Type=application/json' --body '@preauthorize.json'
+Remove-Item api.json, preauthorize.json
+
+$api.appId      # ENTRA_CLIENT_ID for azd
+$client.appId   # the client ID your MCP clients use
+```
+
+Then assign the **DevBrain User** role to people on the server registration's enterprise application (deploy step 2). Recommended: on that enterprise application, set **Properties** → **Assignment required?** to **Yes**, so Entra stops unassigned users at sign-in.
+
+### Optional: Azure Front Door
+
+DevBrain can publish through an Azure Front Door Standard or Premium profile you already have. The template adds a dedicated endpoint, route, origin, custom domain with a managed certificate, and a WAF policy to that profile. It doesn't change the profile's existing routes, WAF policies, or security policies. Set these values before `azd provision`:
+
+```powershell
 azd env set FRONT_DOOR_PROFILE_NAME <front-door-profile>
 azd env set FRONT_DOOR_RESOURCE_GROUP <front-door-resource-group>
 azd env set FRONT_DOOR_SUBSCRIPTION_ID <subscription-id>  # only when the profile is in another subscription
@@ -203,17 +275,16 @@ azd provision
 
 The Front Door profile and DNS zone can be in other subscriptions of the same tenant. The Front Door resource group and subscription default to DevBrain's own, and the DNS zone's default to the Front Door profile's. The identity that runs `azd provision` needs to be able to deploy into each of those resource groups.
 
-`CUSTOM_DOMAIN_NAME` becomes the OAuth issuer, the protected-resource URL, and the redirect URI, so register the new `OAUTH_REDIRECT_URI` on the Entra app (step 4). With `DNS_ZONE_NAME` set, provisioning creates the CNAME and the `_dnsauth` validation TXT record. Without it, create both records yourself, using the `FRONT_DOOR_ENDPOINT_HOST_NAME` and `FRONT_DOOR_DOMAIN_VALIDATION_TOKEN` outputs. Front Door issues the managed certificate after it validates the domain, which can take several minutes.
+Front Door serves the host name in `CUSTOM_DOMAIN_NAME`. With `DNS_ZONE_NAME` set, provisioning creates the CNAME and the `_dnsauth` validation TXT record. Without it, create both records yourself, using the `FRONT_DOOR_ENDPOINT_HOST_NAME` and `FRONT_DOOR_DOMAIN_VALIDATION_TOKEN` outputs. Front Door issues the managed certificate after it validates the domain, which can take several minutes.
 
-To move an existing deployment behind Front Door, add the new redirect URI to the Entra app before you provision, and keep the old one until every client has moved. As soon as provisioning finishes, the Container Apps URL rejects MCP traffic, so point each client at `DEVBRAIN_MCP_URL` and sign in again. Remove the old redirect URI once nothing uses it.
+To move an existing deployment behind Front Door, keep its host name and repoint the DNS record at Front Door. As soon as provisioning finishes, the app rejects MCP traffic that doesn't come through Front Door.
 
 The WAF policy uses custom rules only, so it works on the Standard tier:
 
 | Rule | Behavior |
 |------|----------|
 | Country allow list | Blocks clients outside `FRONT_DOOR_ALLOWED_COUNTRIES` when set |
-| Path allow list | Blocks anything other than `/mcp`, `/.well-known/*`, `/register`, `/authorize`, `/callback`, `/token`, and `/healthz` |
-| OAuth rate limit | `30` requests per minute per client IP to `/register`, `/authorize`, `/callback`, and `/token` |
+| Path allow list | Blocks anything other than `/mcp`, `/.well-known/*`, and `/healthz` |
 | Overall rate limit | `1000` requests per five minutes per client IP |
 
 With Front Door enabled, the app also sets `FrontDoor__Id` to the profile's ID and rejects any request without the matching `X-Azure-FDID` header. As a result, the `*.azurecontainerapps.io` host name can't be used to bypass the WAF. `/healthz` stays open for Container Apps health probes.
@@ -227,8 +298,6 @@ az afd profile update --subscription <subscription-id> --resource-group <front-d
 
 A write that returned `504` might still have been applied. Before retrying an `AppendDocument`, which isn't idempotent, check the document with `GetDocumentMetadata` or `CompareDocument`.
 
-To use a custom domain without Front Door, set only `CUSTOM_DOMAIN_NAME` and [bind the domain to the Container App](https://learn.microsoft.com/azure/container-apps/custom-domains-managed-certificates) yourself.
-
 ## First Run
 
 After a fresh deployment, seed the shared usage guide so any AI tool connecting to the new instance knows how to use DevBrain.
@@ -238,100 +307,81 @@ After a fresh deployment, seed the shared usage guide so any AI tool connecting 
 
    > Read `docs/seed/ref-devbrain-usage.md` and store it in DevBrain with `UpsertDocument`, key `ref:devbrain-usage`, project `default`, tags `meta`, `instructions`, `usage`.
 
-Re-running is safe because every upsert is a full overwrite. Seeding goes through a signed-in client because every DevBrain tool call requires a per-user OAuth token with the `DevBrain.User` role.
+Re-running is safe because every upsert is a full overwrite. Seeding goes through a signed-in client because every DevBrain tool call requires an Entra access token with the `DevBrain.User` role.
 
-## Upgrading from 1.x (Azure Functions)
+## Upgrading from 2.x
 
-DevBrain 2.0 removes the Azure Functions host. On an existing 1.x environment:
+DevBrain 3.0 removes its built-in OAuth server. Clients now sign in to Entra directly, so every client has to be re-added with a client ID. Documents carry over unchanged. On an existing 2.x environment:
 
-1. On the existing Entra app, add the `DevBrain.User` app role and assign it (step 1, item 3, and step 2). Then, in the existing azd environment, run `azd provision`, add the new redirect URI (step 4), and run `azd deploy`. The Container App reads and writes the same Cosmos `documents` container, so no data migration is needed.
-2. Point every MCP client at `https://<container-app-fqdn>/mcp` in place of `https://<function-app>/runtime/webhooks/mcp`. Each client signs in once against the new endpoint.
-3. Once no client uses the old endpoint, delete the resources that `azd provision` no longer manages. Provisioning is incremental, so it doesn't remove them for you:
-   - the `func-devbrain-<token>` Function App and its `plan-devbrain-<token>` Flex Consumption plan. Deleting the Function App also removes its system-assigned identity; Azure then shows that identity's old role assignments as "Identity not found", and you can remove them.
-   - the `deploymentpackage` and `dataprotection-keys` blob containers in the storage account
-4. Remove the old Function App URL from the Entra app's redirect URIs.
+1. **Host name.** If the deployment uses the default `*.azurecontainerapps.io` host name, pick a host name on a domain verified in your tenant. Entra requires it for the Application ID URI. After step 3 below, point it at DevBrain (deploy step 3).
+2. **Entra.** Choose one:
+   - **Keep the existing registration.** `ENTRA_CLIENT_ID` is already set in the azd environment, so the template leaves Entra alone. On the existing DevBrain registration, set the token version to `2`, set the Application ID URI, and add the `documents.readwrite` scope. Then create the client registration and pre-authorize it. [Managing the Entra registrations yourself](#managing-the-entra-registrations-yourself) has each step. The `DevBrain.User` role and its assignments stay as they are.
+   - **Let the template create new ones.** Run `azd env set ENTRA_CLIENT_ID ""`. Provisioning then creates both registrations in the subscription's tenant and points the server at that tenant, whatever `ENTRA_TENANT_ID` holds. You then assign people the **DevBrain User** role on the new enterprise application (deploy step 2). Delete the old registration during cleanup.
+3. **Deploy before you provision.** Run `azd deploy` first, then `azd env set CUSTOM_DOMAIN_NAME <host>` if it isn't set, then `azd provision`. If the host name is bound directly to the Container App rather than served by Front Door, set `CUSTOM_DOMAIN_CERTIFICATE_ID` before that provision (deploy step 3), or the provision removes the binding. Don't run `azd up` or `azd provision` first: provisioning removes settings the 2.x image needs to start, so a 2.x revision created by it never becomes healthy. The 2.x revision keeps answering for about a minute after `azd deploy` finishes, while the new revision takes over.
+4. **Clients.** Remove DevBrain from each MCP client and add it again with the client ID (see [Configure Your MCP Client](#configure-your-mcp-client)). Tokens issued by 2.x stop working as soon as 3.0 is deployed.
+5. **Cleanup.** Provisioning is incremental, so it doesn't delete what it no longer manages. Once clients are connected, delete:
+   - the `kvdevbrain<token>` Key Vault. It has purge protection, so it stays soft-deleted for 90 days.
+   - the `sadevbrain<token>` storage account
+   - the `oauth_state` container in the Cosmos DB `devbrain` database
+   - on the 2.x DevBrain app registration, the client secret and the **Web** redirect URI ending in `/callback`, or the whole registration if the template created new ones
 
-1.x OAuth records left in the `oauth_state` container expire on their own through Cosmos TTL.
+You can also clear the azd values that 3.0 no longer reads: `ENTRA_CLIENT_SECRET`, `JWT_SIGNING_SECRET`, `OAUTH_ACCESS_TOKEN_LIFETIME_MINUTES`, and `OAUTH_REFRESH_REPLAY_LIFETIME_MINUTES`.
+
+To upgrade from 1.x (Azure Functions), move to 2.1 first by following the [2.1.0 README](https://github.com/Ignite-Solutions-Group/devbrain/blob/v2.1.0/README.md#upgrading-from-1x-azure-functions).
 
 ## Operating notes
 
-- **Client secret expiry.** When the Entra client secret expires, sign-ins and token refreshes fail. Before it expires, create a new secret and write it to the `entra-client-secret` Key Vault secret, either with `az keyvault secret set` or by setting `ENTRA_CLIENT_SECRET` and re-running `azd provision`. Container Apps picks up the new version within 30 minutes. To apply it immediately, restart the active revision with `az containerapp revision restart`.
-- **JWT signing secret rotation.** Replacing `jwt-signing-secret` invalidates every DevBrain access token already issued, so clients re-authenticate on their next call. It's the "sign everyone out" lever.
-- **Cold starts.** The template defaults to zero minimum replicas, so the first request after an idle period waits for a container to start. Set `containerAppMinReplicas` to `1` in `infra/main.bicep` if interactive latency matters more than idle cost. Behind Front Door, keep the profile's origin response timeout longer than a cold start, or that first request can return `504` (see [Optional: custom domain and Azure Front Door](#optional-custom-domain-and-azure-front-door)).
+- **Nothing to rotate.** The server holds no client secret or signing key. It validates tokens with the signing keys Entra publishes.
+- **Removing access.** Remove a user's `DevBrain User` assignment in Entra. Their client keeps working until its current access token expires, about an hour by default. To cut a user off at the next token refresh, also revoke their sign-in sessions in Entra.
+- **Cold starts.** The template defaults to zero minimum replicas, so the first request after an idle period waits for a container to start. Set `containerAppMinReplicas` to `1` in `infra/main.bicep` if interactive latency matters more than idle cost. Behind Front Door, keep the profile's origin response timeout longer than a cold start, or that first request can return `504` (see [Optional: Azure Front Door](#optional-azure-front-door)).
 - **Cost profile.** The main fixed costs are Cosmos DB, which uses standard provisioned throughput by default, and the Basic Azure Container Registry. Container Apps compute scales to zero by default. Check the Cosmos throughput settings against your budget before a long-running trial.
 - **Serverless Cosmos DB.** If the subscription's one free-tier Cosmos account is already in use, run `azd env set COSMOS_SERVERLESS true` before the first `azd provision`. Cosmos DB then bills per request and per GB stored, which is usually far cheaper for a small team's knowledge store, at the cost of no throughput or latency guarantees. Cosmos DB fixes the capacity mode when it creates the account, so set this before the first provision.
-- **Tearing down a trial.** The Key Vault has purge protection on, so `azd down` leaves it soft-deleted for 90 days and its name can't be reused in that time. For another trial, create a new azd environment name (`azd env new`) rather than re-provisioning the old one.
 
 ## Configure Your MCP Client
 
-DevBrain uses OAuth 2.0 with Dynamic Client Registration (DCR). Clients that support the MCP OAuth spec connect with just a URL — no API keys, no manual configuration, no local proxies. The server handles registration, authorization, and token exchange automatically via the built-in DCR facade backed by your Entra tenant.
+Every client needs two values: the MCP URL (`azd env get-value DEVBRAIN_MCP_URL`) and the client ID of the **DevBrain MCP Client** registration (`azd env get-value ENTRA_MCP_CLIENT_ID`). The client ID isn't a secret. No client needs a client secret, an API key, or a local proxy.
 
-The examples below use the default Container Apps host name. If you set `CUSTOM_DOMAIN_NAME`, use that host instead; `azd env get-value DEVBRAIN_MCP_URL` prints the exact URL.
+Each client's redirect URI must be on that registration. If sign-in fails with a redirect URI error from Entra (`AADSTS50011`), add the URI the error shows: through `ENTRA_CLIENT_REDIRECT_URIS` and `azd provision` when the template created the registration, or under **Mobile and desktop applications** in the portal when you manage it yourself.
 
 ### Claude Code CLI
 
 ```bash
-claude mcp add devbrain --transport http https://<CONTAINER_APP_FQDN>/mcp
+claude mcp add --transport http --client-id <CLIENT_ID> devbrain https://devbrain.contoso.com/mcp
 ```
 
-On first use, Claude Code opens a browser for Entra login. Subsequent sessions re-use the stored token.
+Run `/mcp` in Claude Code, select `devbrain`, and sign in. Later sessions reuse the stored token.
 
 ### Claude Desktop / Claude Mobile / Claude.ai Web
 
-Add as a custom MCP connector pointing at:
+Add a custom connector with the MCP URL. Open **Advanced settings**, enter the client ID, and leave the client secret empty. Then connect and sign in.
 
-```
-https://<CONTAINER_APP_FQDN>/mcp
-```
+### ChatGPT / Codex app
 
-OAuth completes automatically — no proxy, no function key, no manual headers.
-
-### ChatGPT / Codex (Windows App and CLI)
-
-The modern unified ChatGPT/Codex app for Windows is currently working well with DevBrain OAuth. This is treated as operationally healthy but still under monitoring, rather than a permanent compatibility guarantee.
-
-```bash
-codex mcp add devbrain --transport http https://<CONTAINER_APP_FQDN>/mcp
-```
-
-### OAuth token windows
-
-DevBrain rotates OAuth refresh tokens on every refresh. To tolerate brief client retry or restart races while a credential cache catches up, the just-rotated token remains a replay marker for a short period and returns the same replacement refresh token during that window.
-
-Deployments can tune the access-token lifetime and refresh replay window when their client mix or operating environment needs a different refresh cadence. For example:
-
-```powershell
-azd env set OAUTH_ACCESS_TOKEN_LIFETIME_MINUTES 45
-azd env set OAUTH_REFRESH_REPLAY_LIFETIME_MINUTES 5
-azd provision
-```
-
-`azd provision` applies the settings to the Container App and rolls a new revision. `azd deploy` only deploys a new application image, so existing settings persist across code-only updates. If the `OAUTH_*` values are not set, DevBrain uses its built-in defaults.
-
-These `azd` values provision the equivalent application settings:
-
-```text
-OAuth__AccessTokenLifetimeMinutes=45
-OAuth__RefreshReplayLifetimeMinutes=5
-```
-
-For a one-off test on an already-provisioned app, set the same `OAuth__*` environment variables on the Container App directly, which creates a new revision. Both values must be whole minutes from 1 through 1,440. Defaults are 10 minutes for access tokens and 5 minutes for refresh replay markers.
-
-Keep both windows as short as the client population allows. A longer access-token lifetime reduces refresh frequency but extends the useful lifetime of a stolen bearer token. A longer replay window makes an old refresh token reusable for longer and should only be used to accommodate a measured client retry interval.
+Create an app with the MCP URL and **OAuth** authentication. In **Advanced settings**, choose a user-defined OAuth client, enter the client ID, and leave the client secret empty. ChatGPT generates a **Callback URL** when the app is created, of the form `https://chatgpt.com/connector/oauth/<id>`. It's specific to that app, so an app you delete and create again gets a new one. Add it to the client registration as a redirect URI before you sign in, and remove the URIs of apps you've deleted.
 
 ### VS Code / GitHub Copilot
 
-DevBrain 2.0 owns the `/mcp` protocol surface directly and returns the specification-required `401` plus `WWW-Authenticate: Bearer resource_metadata="..."` challenge. That removes the Azure Functions host-layer limitation that stopped VS Code and GitHub Copilot from starting OAuth in 1.x. VS Code and GitHub Copilot now complete OAuth and use DevBrain's tools end to end.
+Add the server to `mcp.json` (**MCP: Open User Configuration**):
 
+```json
+{
+  "servers": {
+    "devbrain": {
+      "type": "http",
+      "url": "https://devbrain.contoso.com/mcp",
+      "oauth": {
+        "clientId": "<CLIENT_ID>"
+      }
+    }
+  }
+}
 ```
-https://<CONTAINER_APP_FQDN>/mcp
-```
 
-Add it as an HTTP MCP server. VS Code starts the Entra sign-in on first use.
+Start the server from `mcp.json` and sign in. VS Code receives the sign-in on `http://127.0.0.1:33418/`, which the template registers. If Entra reports a redirect URI mismatch, add the URI it names. The portal's redirect URI box doesn't accept `http://127.0.0.1` URIs; `ENTRA_CLIENT_REDIRECT_URIS` and the registration's manifest do.
 
-### Cursor
+### Other clients
 
-Expected to work, because Cursor supports current MCP OAuth with DCR, but not yet validated. Connect it to `https://<CONTAINER_APP_FQDN>/mcp`.
+Any MCP client that supports OAuth with a pre-registered client ID can connect. Give it the MCP URL and the client ID, and add its redirect URI to the client registration. Clients that only support Dynamic Client Registration can't sign in, because Entra doesn't offer it.
 
 ## Session Startup / AGENTS.md
 
@@ -376,7 +426,7 @@ All tools accept an optional `project` parameter (defaults to `"default"`) to is
 | `UpsertDocument` | `key` (required), `content` (required), `tags`, `project` | Create or replace a document by key |
 | `AppendDocument` | `key` (required), `content` (required), `separator`, `tags`, `project` | Append content to an existing document (or create it). Server-side concatenation; tag union. |
 | `UpsertDocumentChunked` | `key` (required), `content` (required), `chunkIndex` (required), `totalChunks` (required), `tags`, `project` | Upload a document in multiple chunks when it is too large to emit in a single LLM turn. |
-| `GetDocument` | `key` (required), `project` | Retrieve a document by key |
+| `GetDocument` | `key` (required), `project` | Retrieve a document by key. The body is in the `text` field of the result |
 | `GetDocumentMetadata` | `key` (required), `project` | Retrieve document metadata (tags, timestamps, contentHash, contentLength) without the content body |
 | `CompareDocument` | `key` (required), `content` or `contentHash` (one required), `project` | Check whether candidate content matches a stored document by SHA-256 hash |
 | `PreviewEditDocument` | `key` (required), `oldText` (required), `newText` (required), `expectedOccurrences`, `caseSensitive`, `project` | Preview a literal text replacement without writing; returns match count, before/after preview, and the current content hash |
@@ -464,13 +514,13 @@ Keys use colon as the separator (e.g. `acme-platform:sprint:license-sync`). **Wr
 
 ## Local Development
 
-1. Install the .NET 10 SDK and Azure CLI.
+1. Install the .NET 11 SDK and Azure CLI.
 
-2. Sign in to Azure so `DefaultAzureCredential` can reach the data services:
+2. Sign in to Azure so `DefaultAzureCredential` can reach Cosmos DB:
    ```powershell
    az login
    ```
-   Point local runs at a **dev** DevBrain environment, not production. Your identity needs **Cosmos DB Built-in Data Contributor** (a Cosmos SQL role assignment), **Storage Blob Data Contributor** on the storage account, and **Key Vault Crypto User** on the vault.
+   Point local runs at a **dev** DevBrain environment, not production. Your identity needs **Cosmos DB Built-in Data Contributor** (a Cosmos SQL role assignment) on the account.
 
 3. Configure the required settings with .NET user secrets. The server fails fast at startup if any of these is missing:
    ```powershell
@@ -478,13 +528,8 @@ Keys use colon as the separator (e.g. `acme-platform:sprint:license-sync`). **Wr
    dotnet user-secrets --project $p set CosmosDb:AccountEndpoint 'https://<cosmos-account>.documents.azure.com:443/'
    dotnet user-secrets --project $p set OAuth:BaseUrl 'http://localhost:5000'
    dotnet user-secrets --project $p set OAuth:EntraTenantId '<tenant-guid>'
-   dotnet user-secrets --project $p set OAuth:EntraClientId '<app-client-id>'
-   dotnet user-secrets --project $p set OAuth:EntraClientSecret '<client-secret>'
-   dotnet user-secrets --project $p set OAuth:JwtSigningSecret ([Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)))
-   dotnet user-secrets --project $p set DataProtection:BlobUri 'https://<storage-account>.blob.core.windows.net/dataprotection-keys-v2/keys.xml'
-   dotnet user-secrets --project $p set DataProtection:KeyVaultKeyUri 'https://<key-vault>.vault.azure.net/keys/data-protection-key'
+   dotnet user-secrets --project $p set OAuth:EntraClientId '<dev-devbrain-app-client-id>'
    ```
-   Add `http://localhost:5000/callback` as a second **Web** redirect URI on the Entra app to sign in against the local server.
 
 4. Run the server:
    ```powershell
@@ -492,12 +537,19 @@ Keys use colon as the separator (e.g. `acme-platform:sprint:license-sync`). **Wr
    ```
    The local MCP endpoint is `http://localhost:5000/mcp`, and `/healthz` is anonymous.
 
-5. Run the tests. They use xUnit v3 on Microsoft.Testing.Platform, which `global.json` opts into:
+5. Call it with a token. An MCP client can't complete the sign-in against `localhost`, because Entra only issues tokens for the registration's Application ID URI, which is the dev environment's public MCP URL. The local server accepts any token issued for that registration, so get one and send it as a bearer token. `scripts/get-access-token.ps1` signs you in through the dev environment's MCP client registration, the way an MCP client does, and returns the access token:
+   ```powershell
+   $token = ./scripts/get-access-token.ps1 -TenantId '<tenant-guid>' -ClientId '<dev-mcp-client-id>' -McpUrl 'https://<dev-host>/mcp'
+   claude mcp add --transport http devbrain-local http://localhost:5000/mcp --header "Authorization: Bearer $token"
+   ```
+   The token lasts about an hour. Run the script again for a new one.
+
+6. Run the tests. They use xUnit v3 on Microsoft.Testing.Platform, which `global.json` opts into:
    ```powershell
    dotnet test --solution devbrain.slnx
    ```
 
-6. Optional dependency health checks from the repository root:
+7. Optional dependency health checks from the repository root:
    ```powershell
    dotnet list devbrain.slnx package --vulnerable --include-transitive
    dotnet list devbrain.slnx package --outdated
@@ -506,41 +558,43 @@ Keys use colon as the separator (e.g. `acme-platform:sprint:license-sync`). **Wr
 
 ## Authentication
 
-DevBrain implements RFC 7591 Dynamic Client Registration (DCR) with an in-process OAuth proxy that brokers a single pre-registered Entra app. From the client's perspective, DevBrain *is* the authorization server. Internally it delegates to your tenant's Entra ID for user authentication.
+DevBrain is an OAuth 2.0 protected resource, and Microsoft Entra ID is its authorization server. The server doesn't run OAuth endpoints, issue tokens, or store anything about a sign-in.
 
-The 2026-07-28 specification deprecates DCR in favor of Client ID Metadata Documents but retains it for backward compatibility. DevBrain keeps DCR for the clients in its compatibility matrix while honoring the revision's authorization hardening: `application_type` metadata, RFC 8707 resource binding, and RFC 9207 issuer identification on authorization responses.
+1. A client calls `/mcp` without a token. DevBrain answers `401` with a `WWW-Authenticate` header that names its protected-resource metadata and the scope to request.
+2. The client reads `/.well-known/oauth-protected-resource`, which names your Entra tenant as the authorization server.
+3. The client signs the user in at Entra with the pre-registered client ID and PKCE, and gets an access token for DevBrain.
+4. DevBrain validates the token on every request: Entra's signature, your tenant as issuer, the DevBrain registration as audience, the lifetime, the `documents.readwrite` scope, and the `DevBrain.User` app role.
 
-This solves two problems that previously blocked MCP OAuth:
+Three things follow from using Entra directly:
 
-1. **Entra doesn't support DCR** — DevBrain's facade implements it, issuing opaque `client_id` handles that all map to the same upstream Entra app.
-2. **Claude.ai ignores external IdP endpoints in discovery metadata** — DevBrain hosts its own `/.well-known/oauth-authorization-server` and `/.well-known/oauth-protected-resource` on its own domain.
+- **A pre-registered client ID.** Entra doesn't support Dynamic Client Registration, so clients can't register themselves. One public client registration, shared by all your MCP clients, takes its place. Give each MCP server its own client registration rather than sharing one across servers, so a sign-in for one can't be used to reach another.
+- **A verified host name.** Clients tell Entra which resource they want by its URL, and Entra only issues the token if that URL is the registration's Application ID URI. Entra accepts an `https` Application ID URI only on a domain verified in the tenant, which rules out the default `*.azurecontainerapps.io` host name.
+- **Entra's token lifetimes.** Access tokens last about an hour by default, and Entra handles refresh. A role or assignment change takes effect when the current access token expires.
 
 Every write operation records the authenticated user's Entra UPN in the `updatedBy` field.
 
-The deployment is intentionally single-tenant. Validated Entra `roles` claims are carried into the local DevBrain session, and `/mcp` requires the `DevBrain.User` app role. There is no application-level administrator role or maintenance endpoint; administration is performed through Azure and Entra control planes.
+The server reads the scope name from the `OAuth:Scope` setting, which defaults to `documents.readwrite`. The template always uses the default; change the setting only if you host the server yourself against a registration whose scope has another name.
 
-### Refresh Token Rotation
+The deployment is intentionally single-tenant: tokens from any other tenant are rejected. There is no application-level administrator role or maintenance endpoint; administration is performed through Azure and Entra control planes.
 
-Access tokens are short-lived and DevBrain refresh tokens rotate on every refresh. By default, the old refresh token becomes a five-minute replay marker that points at the replacement token, which makes immediate MCP client retries idempotent without reopening the OAuth flow. Replays outside the configured window still fail with `invalid_grant`, and every successful refresh or replay extends the upstream token vault record for the same local refresh window. See [OAuth token windows](#oauth-token-windows) for configuration and security tradeoffs.
+The scope is consentable by administrators only, and the MCP client registration is pre-authorized for it, so no other client application can get a DevBrain token through user consent. The server doesn't check which client application a token was issued to; restrict that in Entra by not granting the scope to other applications.
 
-The first use of each rotated refresh token also refreshes the upstream Entra session and revalidates tenant, user identity, and app-role claims. Assignment changes therefore take effect when the current short-lived access token expires rather than remaining cached for the full local refresh-token lifetime.
+An ID token is never accepted in place of an access token. An app-only token (client credentials) is accepted only if it carries the `DevBrain.User` role. The role as documented allows users and groups only, so no application can get it unless you add **Applications** to the role's allowed member types and grant it. Writes made with such a token record the application's object ID in `updatedBy`.
+
+Before 3.0, DevBrain ran its own OAuth server with Dynamic Client Registration in front of Entra. See [Upgrading from 2.x](#upgrading-from-2x).
 
 ## Client compatibility
 
-The 2.0 host keeps the same OAuth DCR flow as 1.x and fixes the VS Code/Copilot challenge blocker. "Working" means the client works with DevBrain's OAuth flow in production use.
+DevBrain 3.0 changed how clients sign in, so the 2.x results no longer apply. This table records what has been checked against 3.0. "Documented" means Microsoft [documents the client](https://learn.microsoft.com/graph/mcp-server/get-started#supported-clients) signing in to an Entra-protected MCP server with a pre-registered public client ID, but nobody has confirmed it against DevBrain 3.0 yet.
 
-| Client | Platform | Auth | Status |
-|--------|----------|------|--------|
-| Claude Code CLI | Windows Terminal | OAuth (DCR) | ✅ Working |
-| Claude Code CLI | WSL | OAuth (DCR) | ✅ Working |
-| Claude Code | claude.ai web | OAuth (DCR) | ✅ Working |
-| Claude Desktop | Windows | OAuth (DCR) | ✅ Working |
-| Claude Mobile | Android | OAuth (DCR) | ✅ Working |
-| ChatGPT / Codex unified app | Windows | OAuth (DCR) | ✅ Working; monitoring continues |
-| Codex CLI | Windows Terminal | OAuth (DCR) | ✅ Working |
-| Codex CLI | WSL | OAuth (DCR) | ✅ Working |
-| VS Code / GitHub Copilot | Windows | OAuth (DCR) | ✅ Working (new in 2.0) |
-| Cursor | — | OAuth (DCR) | Expected to work; not yet validated |
+| Client | Sign-in | Status |
+|--------|---------|--------|
+| Claude Code CLI | Client ID | Documented; not yet confirmed on 3.0 |
+| Claude (claude.ai, desktop, mobile) | Client ID | Confirmed on 3.0 with a claude.ai connector |
+| ChatGPT / Codex app | Client ID | Confirmed on 3.0 with ChatGPT |
+| VS Code / GitHub Copilot | Client ID | Confirmed on 3.0 with VS Code on Windows |
+| Codex CLI | Client ID | Not validated |
+| Cursor | Client ID | Not validated |
 
 ## Contributing
 

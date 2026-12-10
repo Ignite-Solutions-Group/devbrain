@@ -29,10 +29,6 @@ param dnsZoneId string = ''
 @description('Two-letter country codes allowed through the WAF. Empty allows every country.')
 param allowedCountryCodes array = []
 
-@description('Requests per minute per client IP allowed to the OAuth endpoints.')
-@minValue(10)
-param oauthRateLimitPerMinute int = 30
-
 @description('Requests per five minutes per client IP allowed across the whole host.')
 @minValue(10)
 param requestRateLimitPerFiveMinutes int = 1000
@@ -95,7 +91,7 @@ resource customDomain 'Microsoft.Cdn/profiles/customDomains@2024-02-01' = {
   }
 }
 
-// No cacheConfiguration: every MCP and OAuth response is per-caller, so caching stays off.
+// No cacheConfiguration: every MCP response is per-caller, so caching stays off.
 resource route 'Microsoft.Cdn/profiles/afdEndpoints/routes@2024-02-01' = {
   parent: endpoint
   name: 'route-devbrain'
@@ -123,8 +119,7 @@ resource route 'Microsoft.Cdn/profiles/afdEndpoints/routes@2024-02-01' = {
 // Custom rules only, so the policy works on the Standard tier. RequestUri patterns accept an
 // optional scheme and host prefix so they match whether Front Door presents the full URL or the path.
 
-var allowedPathPattern = '^(?:https?://[^/]+)?/(?:(?:mcp|register|authorize|callback|token|healthz)(?:[/?]|$)|\\.well-known/)'
-var oauthPathPattern = '^(?:https?://[^/]+)?/(?:register|authorize|callback|token)(?:[/?]|$)'
+var allowedPathPattern = '^(?:https?://[^/]+)?/(?:(?:mcp|healthz)(?:[/?]|$)|\\.well-known/)'
 
 var geoRules = empty(allowedCountryCodes) ? [] : [
   {
@@ -162,28 +157,9 @@ var baseRules = [
     ]
   }
   {
-    // /register is open by design (RFC 7591), so cap how fast one client IP can create records.
-    name: 'RateLimitOAuth'
-    priority: 30
-    enabledState: 'Enabled'
-    ruleType: 'RateLimitRule'
-    rateLimitDurationInMinutes: 1
-    rateLimitThreshold: oauthRateLimitPerMinute
-    action: 'Block'
-    matchConditions: [
-      {
-        matchVariable: 'RequestUri'
-        operator: 'RegEx'
-        negateCondition: false
-        matchValue: [oauthPathPattern]
-        transforms: ['Lowercase']
-      }
-    ]
-  }
-  {
     // Every valid request has a Host header, so this matches all traffic.
     name: 'RateLimitAll'
-    priority: 40
+    priority: 30
     enabledState: 'Enabled'
     ruleType: 'RateLimitRule'
     rateLimitDurationInMinutes: 5

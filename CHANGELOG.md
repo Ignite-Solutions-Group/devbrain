@@ -4,6 +4,47 @@ All notable changes to DevBrain are tracked in this file. Versions follow [Seman
 
 ## [Unreleased]
 
+## [3.0.0] — 2026-12-09
+
+DevBrain 3.0 removes its built-in OAuth server. MCP clients now sign in to Microsoft Entra ID directly with a pre-registered client ID, and the server only validates the tokens Entra issues. It also moves to .NET 11 and version 2.4.1 of the MCP C# SDK. Documents carry over unchanged, but this is a breaking release: it needs Entra and host-name changes, and every client has to be re-added. Follow "Upgrading from 2.x" in the README, and note that it deploys before it provisions.
+
+### Added
+
+- `azd provision` creates both Entra app registrations (the DevBrain server and the public MCP client) through the Microsoft Graph Bicep extension, and outputs `ENTRA_TENANT_ID`, `ENTRA_SERVER_CLIENT_ID`, `ENTRA_MCP_CLIENT_ID`, `ENTRA_APPLICATION_ID_URI`, and `ENTRA_SCOPE`. The scope it defines needs administrator consent, and the MCP client is pre-authorized for it. `ENTRA_CLIENT_REDIRECT_URIS` adds client redirect URIs. `ENTRA_TENANT_ID` and `ENTRA_CLIENT_ID` are now optional; setting `ENTRA_CLIENT_ID` keeps registrations you manage yourself and creates none, which is what an upgraded 2.x environment does by default.
+- Added `scripts/get-access-token.ps1`, which signs in through the MCP client registration and returns an access token for checking a deployment or calling a local server.
+- Added an optional `CUSTOM_DOMAIN_CERTIFICATE_ID` azd value. When the host name is bound directly to the Container App, it declares the binding in the template so later provisions keep it.
+- The server logs the reason when it rejects a bearer token, and which check failed when it refuses a caller with a valid token. An expired token is logged at information level. The token itself is never logged.
+- When `Cors:AllowedOrigins` is set, the CORS policy now covers the protected-resource metadata as well as `/mcp`, and exposes the `WWW-Authenticate` header so a browser-based client can read the sign-in challenge.
+
+### Changed
+
+- **Breaking:** Replaced the self-hosted OAuth server (Dynamic Client Registration, `/register`, `/authorize`, `/callback`, `/token`, and DevBrain-issued tokens) with direct Microsoft Entra sign-in, following Microsoft's guide for securing an MCP server with Entra ID. `/.well-known/oauth-protected-resource` now names the Entra tenant as the authorization server, and the `401` challenge carries the fully qualified scope. The server validates Entra v2 access tokens for one tenant: signature, issuer, audience, lifetime, the `documents.readwrite` scope, and the `DevBrain.User` app role.
+- **Breaking:** MCP clients need the client ID of a public client app registration, because Entra doesn't support Dynamic Client Registration. The README lists the redirect URI and setup for Claude Code, Claude, ChatGPT, and VS Code.
+- **Breaking:** `GetDocument` returns the document body in a `text` field instead of `content`, and no longer returns `id`. ChatGPT shows an empty result for a tool whose JSON has a top-level `content` field. The "did you mean" suggestion that `ListDocuments` and `SearchDocuments` return for a near-miss project name uses `text` too.
+- **Breaking:** `UpsertDocument` returns the saved document's metadata (`key`, `project`, `tags`, `updatedAt`, `updatedBy`, `contentHash`, `contentLength`) instead of echoing the whole document back, matching `AppendDocument`.
+- **Breaking:** `CUSTOM_DOMAIN_NAME` is now required. The DevBrain app registration's Application ID URI must be the MCP URL, and Entra only accepts an `https` Application ID URI on a domain verified in the tenant, so the default Container Apps host name can't be used.
+- **Breaking:** The DevBrain app registration needs an Application ID URI, a `documents.readwrite` delegated scope, and `requestedAccessTokenVersion` 2. It no longer needs a client secret or a redirect URI.
+- Access-token lifetime and refresh are now Entra's. A role or assignment change takes effect when the client's current access token expires, about an hour by default, where 2.x re-checked on its own ten-minute tokens.
+- An app-only token is accepted if it carries the `DevBrain.User` role. The documented role allows users and groups only, so this is off unless you add applications to the role.
+- Updated to .NET 11 (`net11.0`, C# 15, and the `11.0` SDK and ASP.NET Core container images) and `ModelContextProtocol.AspNetCore` 2.4.1.
+- The Front Door WAF path allow list now permits only `/mcp`, `/.well-known/*`, and `/healthz`.
+
+### Fixed
+
+- Optional tool parameters can now be left out of a call. The server published them as required in `tools/list` and refused a call that omitted one, so a client had to send `null` for each. This affected `project` on every tool, `tags`, `prefix`, `separator`, `expectedOccurrences`, `caseSensitive`, `add`, `remove`, and the `content` and `contentHash` parameters of `CompareDocument`.
+
+### Removed
+
+- Removed the Key Vault, the storage account and its Data Protection key ring, and the Cosmos DB `oauth_state` container from the template. The server no longer holds a client secret, a signing key, or any sign-in state. Existing deployments keep these resources until you delete them.
+- Removed the `ENTRA_CLIENT_SECRET`, `JWT_SIGNING_SECRET`, `OAUTH_ACCESS_TOKEN_LIFETIME_MINUTES`, and `OAUTH_REFRESH_REPLAY_LIFETIME_MINUTES` azd values, the matching `OAuth__*` and `DataProtection__*` settings, and the `OAUTH_REDIRECT_URI`, `KEY_VAULT_NAME`, `KEY_VAULT_URI`, and `AZURE_KEY_VAULT_NAME` outputs.
+- Removed the Front Door WAF rate-limit rule for the OAuth endpoints, which no longer exist.
+- Removed the `Azure.Extensions.AspNetCore.DataProtection.*`, `Microsoft.AspNetCore.DataProtection`, `Microsoft.IdentityModel.*`, and `System.Security.Cryptography.Xml` package references. Token validation uses `Microsoft.AspNetCore.Authentication.JwtBearer`.
+
+### Upgrade notes
+
+- On an existing 2.x environment, run `azd deploy` before `azd provision`. Provisioning removes settings the 2.x image needs to start, so `azd up` or `azd provision` first leaves a revision that never becomes healthy.
+- Tokens issued by 2.x stop working as soon as 3.0 is deployed. Re-add DevBrain in each client with the client ID.
+
 ## [2.1.0] — 2026-10-20
 
 DevBrain 2.1.0 adds optional publishing through a custom domain and an existing Azure Front Door profile, an opt-in serverless Cosmos DB mode, and fixes for first-time provisioning. It also picks up the fixes for five .NET denial-of-service advisories in `System.Security.Cryptography.Xml` and `System.Security.Cryptography.Pkcs`; redeploy with `azd deploy` to get them. Every new option is off unless you set it.
