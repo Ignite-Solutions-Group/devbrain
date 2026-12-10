@@ -105,7 +105,7 @@ It also creates two Entra app registrations, through the [Microsoft Graph Bicep 
 | `DevBrain (<env-name>)` | The server. Its Application ID URI is the MCP URL, and it defines the `documents.readwrite` scope and the `DevBrain.User` app role. It has no secret and no redirect URI, and its enterprise application requires user assignment. |
 | `DevBrain MCP Client (<env-name>)` | A public client with no secret that every MCP client signs in through. MCP clients can't register themselves with Entra, so you give them this registration's client ID. It's pre-authorized for the scope, so users aren't asked to consent. |
 
-The client registration starts with the redirect URIs for Claude Code (`http://localhost/callback`), VS Code (`http://127.0.0.1:33418/`), and Claude (`https://claude.ai/api/mcp/auth_callback`). To add others, such as the callback URL ChatGPT shows for its app, set them before provisioning and provision again whenever the list changes:
+The client registration starts with the redirect URIs for Claude (`https://claude.ai/api/mcp/auth_callback`), VS Code (`http://127.0.0.1:33418/`), and clients that receive the sign-in on a local `/callback` address, such as OpenCode and `scripts/get-access-token.ps1` (`http://localhost/callback`). To add others, such as the callback URL ChatGPT shows for its app, set them before provisioning and provision again whenever the list changes:
 
 ```powershell
 azd env set ENTRA_CLIENT_REDIRECT_URIS "https://chatgpt.com/connector/oauth/<id>"   # comma-separated
@@ -202,8 +202,8 @@ Every MCP client signs in through this one public client registration. It has no
 
    | Client | Redirect URI |
    |--------|--------------|
-   | Claude Code | `http://localhost/callback` |
-   | Claude (claude.ai, desktop, mobile) | `https://claude.ai/api/mcp/auth_callback` |
+   | Claude (claude.ai, desktop, mobile, Claude Code) | `https://claude.ai/api/mcp/auth_callback` |
+   | OpenCode and `scripts/get-access-token.ps1` | `http://localhost/callback` |
    | VS Code / GitHub Copilot | `http://127.0.0.1:33418/`. The portal's redirect URI box rejects it, so add it in the registration's **Manifest**. |
    | ChatGPT / Codex app | The **Callback URL** ChatGPT shows when you create the app, of the form `https://chatgpt.com/connector/oauth/<id>`. Each ChatGPT app has its own. |
 
@@ -343,17 +343,11 @@ Every client needs two values: the MCP URL (`azd env get-value DEVBRAIN_MCP_URL`
 
 Each client's redirect URI must be on that registration. If sign-in fails with a redirect URI error from Entra (`AADSTS50011`), add the URI the error shows: through `ENTRA_CLIENT_REDIRECT_URIS` and `azd provision` when the template created the registration, or under **Mobile and desktop applications** in the portal when you manage it yourself.
 
-### Claude Code CLI
-
-```bash
-claude mcp add --transport http --client-id <CLIENT_ID> devbrain https://devbrain.contoso.com/mcp
-```
-
-Run `/mcp` in Claude Code, select `devbrain`, and sign in. Later sessions reuse the stored token.
-
-### Claude Desktop / Claude Mobile / Claude.ai Web
+### Claude (claude.ai, desktop, mobile, and Claude Code)
 
 Add a custom connector with the MCP URL. Open **Advanced settings**, enter the client ID, and leave the client secret empty. Then connect and sign in.
+
+The connector belongs to your Claude account, so every Claude client uses it, Claude Code included. There's nothing to add in the Claude Code CLI.
 
 ### ChatGPT / Codex app
 
@@ -378,6 +372,46 @@ Add the server to `mcp.json` (**MCP: Open User Configuration**):
 ```
 
 Start the server from `mcp.json` and sign in. VS Code receives the sign-in on `http://127.0.0.1:33418/`, which the template registers. If Entra reports a redirect URI mismatch, add the URI it names. The portal's redirect URI box doesn't accept `http://127.0.0.1` URIs; `ENTRA_CLIENT_REDIRECT_URIS` and the registration's manifest do.
+
+### OpenCode
+
+Add the server to `opencode.json`:
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "devbrain": {
+        "type": "remote",
+        "url": "https://devbrain.contoso.com/mcp",
+        "oauth": {
+          "client_id": "<CLIENT_ID>",
+          "redirect_uri": "http://localhost:19876/callback",
+          "callback_port": 19876
+        }
+      }
+    }
+  }
+}
+```
+
+Then run `opencode mcp auth devbrain` and sign in. The `redirect_uri` matters: OpenCode's default callback isn't on the client registration, and `http://localhost/callback` on any port is. Older OpenCode configurations put the server directly under `mcp` and name the keys `clientId`, `redirectUri`, and `callbackPort`.
+
+### Codex CLI
+
+Add the server to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.devbrain]
+url = "https://devbrain.contoso.com/mcp"
+scopes = ["https://devbrain.contoso.com/mcp/documents.readwrite"]
+
+[mcp_servers.devbrain.oauth]
+client_id = "<CLIENT_ID>"
+callback_port = 9876
+```
+
+Then run `codex mcp login devbrain`. Codex receives the sign-in on `http://127.0.0.1:<callback_port>/callback/<id>`, where the ID is one Codex derives for this server, so the URI can't be registered ahead of time. The first sign-in fails with `AADSTS50011`. Add the URI that error names to the client registration and sign in again. Keep `callback_port` set, so the URI stays the same.
 
 ### Other clients
 
@@ -585,15 +619,15 @@ Before 3.0, DevBrain ran its own OAuth server with Dynamic Client Registration i
 
 ## Client compatibility
 
-DevBrain 3.0 changed how clients sign in, so the 2.x results no longer apply. This table records what has been checked against 3.0. "Documented" means Microsoft [documents the client](https://learn.microsoft.com/graph/mcp-server/get-started#supported-clients) signing in to an Entra-protected MCP server with a pre-registered public client ID, but nobody has confirmed it against DevBrain 3.0 yet.
+DevBrain 3.0 changed how clients sign in, so the 2.x results no longer apply. This table records what has been checked against 3.0.
 
 | Client | Sign-in | Status |
 |--------|---------|--------|
-| Claude Code CLI | Client ID | Documented; not yet confirmed on 3.0 |
-| Claude (claude.ai, desktop, mobile) | Client ID | Confirmed on 3.0 with a claude.ai connector |
+| Claude (claude.ai, desktop, mobile, Claude Code) | Client ID | Confirmed on 3.0 with a claude.ai connector, including from Claude Code |
 | ChatGPT / Codex app | Client ID | Confirmed on 3.0 with ChatGPT |
 | VS Code / GitHub Copilot | Client ID | Confirmed on 3.0 with VS Code on Windows |
-| Codex CLI | Client ID | Not validated |
+| OpenCode | Client ID | Confirmed on 3.0 |
+| Codex CLI | Client ID | Confirmed on 3.0 |
 | Cursor | Client ID | Not validated |
 
 ## Contributing

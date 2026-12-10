@@ -217,7 +217,7 @@ var entraUserRoleId = guid(resourceGroup().id, environmentName, 'role', 'DevBrai
 
 // Entra ignores the port on http://localhost redirect URIs, so clients that listen on a random port match.
 var defaultMcpClientRedirectUris = [
-  'http://localhost/callback' // Claude Code
+  'http://localhost/callback' // OpenCode, scripts/get-access-token.ps1, and other clients that listen on /callback
   'http://localhost' // Clients that sign in through a system browser on a bare loopback address
   'http://127.0.0.1:33418/' // VS Code
   'https://claude.ai/api/mcp/auth_callback' // Claude (claude.ai, desktop, mobile)
