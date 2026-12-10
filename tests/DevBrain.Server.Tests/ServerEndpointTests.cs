@@ -450,6 +450,24 @@ public sealed class ServerEndpointTests : IClassFixture<DevBrainWebApplicationFa
         Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
     }
 
+    [Fact]
+    public async Task ServerWithTelemetryEnabled_StartsAndServesRequests()
+    {
+        // Nothing listens on this endpoint. The test covers the telemetry packages loading and instrumenting
+        // a request, which is where a mismatched OpenTelemetry or Azure Monitor version fails.
+        const string connectionString =
+            "InstrumentationKey=00000000-0000-0000-0000-000000000000;IngestionEndpoint=https://localhost:1/;LiveEndpoint=https://localhost:1/";
+        using var client = _factory
+            .WithWebHostBuilder(builder => builder.UseSetting("APPLICATIONINSIGHTS_CONNECTION_STRING", connectionString))
+            .CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
+
+        using var health = await client.GetAsync("/healthz", TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.OK, health.StatusCode);
+
+        using var unauthenticated = await client.PostAsync("/mcp", JsonContent.Create(new { }), TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.Unauthorized, unauthenticated.StatusCode);
+    }
+
     private static void AssertInvalidToken(HttpResponseMessage response)
     {
         Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);

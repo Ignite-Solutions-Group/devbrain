@@ -1,8 +1,24 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.Azure.Cosmos" Version="3.63.1" />
+    <PackageReference Include="Microsoft.Azure.Cosmos" Version="3.65.0" />
     <PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
+  </ItemGroup>
+
+  <!--
+    Not used directly. The packages above ask for older versions of these, and NuGet resolves the lowest
+    version that satisfies them, so each is lifted to its current release here.
+  -->
+  <ItemGroup>
+    <PackageReference Include="Azure.Core" Version="1.65.0" />
+    <PackageReference Include="Microsoft.Bcl.AsyncInterfaces" Version="11.0.1" />
+    <PackageReference Include="Microsoft.Bcl.HashCode" Version="6.0.0" />
+    <PackageReference Include="Microsoft.Identity.Client" Version="4.93.0" />
+    <PackageReference Include="Microsoft.Identity.Client.Extensions.Msal" Version="4.93.0" />
+    <PackageReference Include="Microsoft.IdentityModel.Abstractions" Version="8.25.0" />
+    <PackageReference Include="System.ClientModel" Version="1.17.0" />
+    <PackageReference Include="System.Configuration.ConfigurationManager" Version="11.0.1" />
+    <PackageReference Include="System.Memory.Data" Version="11.0.1" />
   </ItemGroup>
 
   <ItemGroup>
