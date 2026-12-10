@@ -8,6 +8,10 @@ All notable changes to DevBrain are tracked in this file. Versions follow [Seman
 
 DevBrain 3.0 removes its built-in OAuth server. MCP clients now sign in to Microsoft Entra ID directly with a pre-registered client ID, and the server only validates the tokens Entra issues. It also moves to .NET 11 and version 2.4.1 of the MCP C# SDK. Documents carry over unchanged, but this is a breaking release: it needs Entra and host-name changes, and every client has to be re-added. Follow "Upgrading from 2.x" in the README, and note that it deploys before it provisions.
 
+### Security
+
+- Pinned `Microsoft.Bcl.Cryptography` to 11.0.1, which fixes CVE-2026-128145, a .NET denial-of-service vulnerability. `Microsoft.IdentityModel.Tokens` otherwise brings in 10.0.2, which is affected, and the server ships that assembly. The same advisory covers the .NET 11.0.0 runtime; `azd deploy` rebuilds the image on the current `aspnet:11.0` base image.
+
 ### Added
 
 - `azd provision` creates both Entra app registrations (the DevBrain server and the public MCP client) through the Microsoft Graph Bicep extension, and outputs `ENTRA_TENANT_ID`, `ENTRA_SERVER_CLIENT_ID`, `ENTRA_MCP_CLIENT_ID`, `ENTRA_APPLICATION_ID_URI`, and `ENTRA_SCOPE`. The scope it defines needs administrator consent, and the MCP client is pre-authorized for it. `ENTRA_CLIENT_REDIRECT_URIS` adds client redirect URIs. `ENTRA_TENANT_ID` and `ENTRA_CLIENT_ID` are now optional; setting `ENTRA_CLIENT_ID` keeps registrations you manage yourself and creates none, which is what an upgraded 2.x environment does by default.
